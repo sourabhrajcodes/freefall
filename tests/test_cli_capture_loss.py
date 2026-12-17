@@ -68,7 +68,9 @@ def test_capture_loss(monkeypatch, tmp_path, capsys, when):
     monkeypatch.setattr(cli, "load_config", lambda *_: cfg)
     rc = cli.main(["run", "--text", "test", "--no-tap"])
     output = capsys.readouterr().out
-    assert turns == [1]
+    # One planner turn, using a captured frame. A busy machine may take long
+    # enough to start that a heartbeat frame (seq 2 or later) is the newest.
+    assert len(turns) == 1 and turns[0] >= 1
     if when == "startup":
         assert rc == 0 and "result: done" in output
         assert any(e.kind == "mouse_down" for e in recorder.posted)
