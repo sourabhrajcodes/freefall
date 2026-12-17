@@ -309,3 +309,72 @@ jobs:
           $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "Freefall-*-x64.msi")
           if ($msi.Count -ne 1) { throw "expected one built MSI, found $($msi.Count)" }
           clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: Freefall-windows-x64-msi
+          path: clients/windows/packaging/out/Freefall-*-x64.msi
+          if-no-files-found: error
+          retention-days: 7
+
+  # Native Windows 11 ARM64 (Snapdragon) runner: the app, brain and packaging
+  # are tested on the architecture this fork targets.
+  windows-arm:
+    name: windows-arm64
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the brain
+        run: |
+          python -m pip install --disable-pip-version-check -e ".[dev]"
+          echo "FREEFALL_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - name: Rust toolchain (pinned)
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Clippy and client tests on Windows ARM64
+        run: |
+          cargo clippy --locked --manifest-path clients/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo test --locked --manifest-path clients/Cargo.toml
+      - name: Python tests on Windows ARM64
+        run: python -m pytest -p no:cacheprovider
+
+  msi-arm64:
+    name: msi-arm64
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build the ARM64 MSI
+        shell: pwsh
+        run: clients/windows/packaging/build-msi.ps1 -HostPython python -Arch arm64
+      - name: Install, check and remove the ARM64 MSI
+        shell: pwsh
+        run: |
+          $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "Freefall-*-arm64.msi")
+          if ($msi.Count -ne 1) { throw "expected one built MSI, found $($msi.Count)" }
+          clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: Freefall-windows-arm64-msi
+          path: clients/windows/packaging/out/Freefall-*-arm64.msi
+          if-no-files-found: error
+          retention-days: 7

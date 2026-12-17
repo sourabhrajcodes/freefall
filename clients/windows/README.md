@@ -95,6 +95,16 @@ menu-bar popover:
   model (saved as `disclosed_to`). For push to talk the dialog is shown after
   you release the keys, so it never interrupts holding them. Configurable
   OpenAI-compatible servers ask once per session.
+- **MSI builds (x64 and ARM64).** `clients\windows\packaging\build-msi.ps1` builds
+  `Freefall-<version>-<arch>.msi` on a matching Windows host (`-Arch auto`
+  defaults to the host architecture; x64 and arm64 are supported). Each
+  architecture uses its own python.org embeddable Python (pinned version and
+  SHA-256), its own hash lock (`scripts\brain-lock-windows.txt` or
+  `scripts\brain-lock-windows-arm64.txt`) and its own signer check (including
+  the Microsoft-signed VC++ runtime DLLs). CI runs a native `windows-11-arm`
+  job that builds, installs, checks and removes the ARM64 MSI and uploads it as
+  the `Freefall-windows-arm64-msi` artifact; `release.yml` builds both MSIs on
+  `v*` tags. Neither MSI is signed or published by this fork yet.
 - **Launcher.** `Start-Freefall.cmd` at the repository root resolves
   `freefall-app.exe` in this order: `%FREEFALL_APP%` if set, then
   `clients\target\release\freefall-app.exe`, then

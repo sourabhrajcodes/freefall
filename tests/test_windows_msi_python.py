@@ -36,10 +36,11 @@ def msi_job(text: str) -> str:
 
 
 def test_the_bundled_python_is_the_pinned_python_org_embeddable_zip():
-    version, sha = default("PythonVersion"), default("PythonSha256")
+    version, sha, sha_arm = default("PythonVersion"), default("PythonSha256"), default("PythonSha256Arm64")
     assert re.fullmatch(r"3\.\d+\.\d+", version)
-    assert re.fullmatch(r"[0-9a-f]{64}", sha)
-    assert "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip" in SCRIPT
+    assert re.fullmatch(r"[0-9a-f]{64}", sha) and re.fullmatch(r"[0-9a-f]{64}", sha_arm)
+    assert "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-$($Spec.Python).zip" in SCRIPT
+    assert 'Python = "amd64"' in SCRIPT and 'Python = "arm64"' in SCRIPT
     assert "Get-FileHash -Algorithm SHA256" in SCRIPT
     # No unsigned standalone CPython, and no URL or checksum from outside the script.
     assert "python-build-standalone" not in SCRIPT.split("#>", 1)[1]
@@ -64,12 +65,14 @@ def test_every_python_org_binary_needs_its_exact_signer():
     psf = re.search(r"\$PsfThumbprints = @\((.*?)\n\)", SCRIPT, re.S).group(1)
     ms = dict(re.findall(r'"([0-9A-F]+)" = "([^"]+)"', re.search(r"\$MsSigners = @\{(.*?)\n\}", SCRIPT, re.S).group(1)))
     thumbs = re.findall(r'"([0-9A-F]+)"', psf) + list(ms)
-    assert len(thumbs) == 5 and all(re.fullmatch(r"[0-9A-F]{40}", t) for t in thumbs)
-    # The runtime DLLs' own signature, and the Windows system catalog's that a
-    # Windows runner reported for vcruntime140_1.dll (public msi job, 49a36d7).
+    assert len(thumbs) == 6 and all(re.fullmatch(r"[0-9A-F]{40}", t) for t in thumbs)
+    # The runtime DLLs' own signature, the Windows system catalog's that a
+    # Windows runner reported for vcruntime140_1.dll (public msi job, 49a36d7),
+    # and the Microsoft Corporation signer of vcruntime140_1.dll in the arm64 zip.
     assert ms == {
         "2650247AC56048BC7928663C02733D25898A1D6E": "Microsoft Windows Software Compatibility Publisher",
         "AD714D3C4B2B794A95441375C954130E9109EF4C": "Microsoft Windows",
+        "21CA9DD6DA7C57C3A599880D17317D7BDA31899C": "Microsoft Corporation",
     }
     for ext in (".exe", ".dll", ".pyd"):
         assert f'"{ext}"' in SCRIPT
@@ -83,7 +86,9 @@ def test_every_signature_mismatch_is_listed_before_failing():
 
 
 def test_dependencies_install_from_the_windows_hash_lock():
-    assert "& $HostPython -I $LockTool check-lock --target windows" in SCRIPT
+    assert "& $HostPython -I $LockTool check-lock --target $LockTarget" in SCRIPT
+    assert 'Lock = "windows"' in SCRIPT and 'LockFile = "brain-lock-windows.txt"' in SCRIPT
+    assert 'Lock = "windows-arm64"' in SCRIPT and 'LockFile = "brain-lock-windows-arm64.txt"' in SCRIPT
     assert '$env:PIP_CONFIG_FILE = "nul"' in SCRIPT and 'Name -like "PIP_*"' in SCRIPT
     assert '"--no-deps"' in SCRIPT
     assert (
@@ -91,7 +96,7 @@ def test_dependencies_install_from_the_windows_hash_lock():
         in SCRIPT
     )
     assert "& $Pip @Common @Locked --target $SitePackages --report $Report" in SCRIPT
-    assert "check-report --target windows --report $Report" in SCRIPT
+    assert "check-report --target $LockTarget --report $Report" in SCRIPT
     assert "--no-build-isolation --no-index $Root" in SCRIPT
     # Nothing installs from an unhashed resolution any more.
     assert "--only-binary=:all: $Root" not in SCRIPT
@@ -132,11 +137,15 @@ def test_the_windows_lock_matches_the_pins_with_pywin32_and_without_mac_packages
     minor = ".".join(default("PythonVersion").split(".")[:2])
     assert dmg.WINDOWS_PY_MINOR == minor
     pins = dmg.check_target_lock("windows")  # raises on any difference
-    lock = dmg.parse_lock(dmg.WINDOWS_LOCK.read_text())
+    lock = dmg.parse_lock(dmg.WINDOWS_LOCK.read_text(encoding="utf-8"))
     assert set(lock) == set(pins) and lock["pywin32"][0] == "312" and "setuptools" in lock
     assert not any(n.startswith("pyobjc") for n in lock) and "onnxruntime" not in lock
+    # The ARM64 MSI uses its own hash lock for the same pins (aarch64 wheels).
+    arm = dmg.parse_lock(dmg.WINDOWS_ARM64_LOCK.read_text(encoding="utf-8"))
+    assert dmg.check_target_lock("windows-arm64")
+    assert set(arm) == set(pins) and arm["pywin32"][0] == "312" and "setuptools" in arm
     # The macOS lock is unchanged: pywin32 only applies on win32.
-    assert "pywin32" not in dmg.parse_lock(dmg.LOCK.read_text())
+    assert "pywin32" not in dmg.parse_lock(dmg.LOCK.read_text(encoding="utf-8"))
     dmg.check_target_lock("macos")
 
 

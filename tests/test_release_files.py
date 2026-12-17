@@ -30,6 +30,7 @@ RELEASE = [
     "Freefall-macOS.dmg",
     "Freefall-linux-x86_64.AppImage",
     "Freefall-windows-x64.msi",
+    "Freefall-windows-arm64.msi",
     "freefall-sbom.spdx.json",
 ]
 
