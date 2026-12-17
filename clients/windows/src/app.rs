@@ -1423,8 +1423,8 @@ mod tests {
         );
 
         // A worktree sibling `freefall` checkout with its own venv.
-        let worktree_exe = Path::new("/home/me/freefall-pr930/clients/target/release/freefall-app.exe");
-        let sibling = PathBuf::from("/home/me/freefall");
+        let worktree_exe = Path::new("/work/freefall-pr930/clients/target/release/freefall-app.exe");
+        let sibling = PathBuf::from("/work/freefall");
         let sibling_venv = sibling.join(".venv/Scripts/python.exe");
         let sibling_init = sibling.join("src/freefall/__init__.py");
         let exists = |p: &Path| p == sibling_venv.as_path() || p == sibling_init.as_path();
