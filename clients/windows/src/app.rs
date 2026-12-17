@@ -517,8 +517,9 @@ mod tests {
 
     #[test]
     fn the_installed_brain_wins_then_the_source_checkout() {
-        let exe = Path::new(r"C:\Program Files\Freefall\bin\freefall-app.exe");
-        let installed = Path::new(r"C:\Program Files\Freefall\brain\python\python.exe");
+        // Unix-style paths, so this decision is tested on Linux and macOS too.
+        let exe = Path::new("/opt/freefall/bin/freefall-app.exe");
+        let installed = Path::new("/opt/freefall/brain/python/python.exe");
         let none = |_: &str| None;
         let (py, args) = brain_launch(exe, "fake:demo", &none, &|p| p == installed).unwrap();
         assert_eq!(py, installed);
@@ -527,9 +528,9 @@ mod tests {
             ["-I", "-B", "-m", "freefall.cli", "serve", "--provider", "fake:demo"],
             "isolated, as freefall-brain.cmd"
         );
-        let dev = |k: &str| (k == "FREEFALL_PYTHON").then(|| r"C:\src\freefall\.venv\Scripts\python.exe".to_string());
-        let (py, args) = brain_launch(exe, "openai:x", &dev, &|p| !p.starts_with(r"C:\Program Files")).unwrap();
-        assert_eq!(py, Path::new(r"C:\src\freefall\.venv\Scripts\python.exe"));
+        let dev = |k: &str| (k == "FREEFALL_PYTHON").then(|| "/opt/src/freefall/.venv/Scripts/python.exe".to_string());
+        let (py, args) = brain_launch(exe, "openai:x", &dev, &|p| !p.starts_with("/opt/freefall")).unwrap();
+        assert_eq!(py, Path::new("/opt/src/freefall/.venv/Scripts/python.exe"));
         assert_eq!(args[0], "-B");
         assert!(
             brain_launch(exe, "x", &none, &|_| false).is_none(),
