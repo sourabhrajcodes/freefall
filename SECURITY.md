@@ -4,7 +4,7 @@ Freefall can see your screen and, in `--live` mode, control your mouse and keybo
 
 ## Reporting a vulnerability
 
-Please report privately to the maintainers (open a private security advisory on the repository once it is public). Do not open a public issue for vulnerabilities. We aim to reply within 7 days.
+Please report privately to the maintainers (open a private security advisory on this repository). Do not open a public issue for vulnerabilities. We aim to reply within 7 days.
 
 ## What the project guarantees
 
@@ -13,7 +13,7 @@ Please report privately to the maintainers (open a private security advisory on 
 - **Confirmation for irreversible actions.** Sending a message or email, deleting, purchases and payments, and entering credentials ask first (the user can turn confirmations off). See the Safety section of the README.
 - **Passwords stay out.** Password and secure text field values are never read or sent. On macOS the app also blacks out password fields in every frame before it is encoded. The focused password field is always covered, wherever it is: on the whole screen the focused application's focus is checked (so a prompt in another app's panel counts), in Private mode the shared app's. When the app cannot tell whether the focused element is a password field, cannot read its bounds, or does not have Accessibility access, it sends no frame. Other password fields of the front app (or the shared app) are hidden on a best-effort basis, from a scan refreshed at most every half second. Chrome and other Chromium browsers are asked to expose their page content to Accessibility. When a browser reports the page as the focused element, the app asks the page for its focused element and then for the element at the caret. No frame is sent when the page shows no content to Accessibility, when a read fails, or when neither answers and a check of that page has not yet found it free of password fields. While a session runs, these browsers build accessibility trees, which costs them some CPU and memory. This browser path has not yet been checked on a real Mac, so for now treat password fields in Chrome and other Chromium browsers as best effort. While frames are held for more than about 2 s, the app says why and the agent pauses instead of acting on an old screenshot; if the hold lasts, the run stops and names the cause. Fields an app does not report to Accessibility, custom controls, and the Python-only capture of `freefall run` are not covered.
 - **No remote telemetry.** Timing logs are local JSONL files under `runs/`. Nothing is sent anywhere except the model and decision providers you configure.
-- **No keys on disk.** Keys are read from environment variables at call time. Config files only name the variable. Logs record variable names, never values. Provider error messages are reduced to the error text.
+- **No keys on disk.** Keys are read from environment variables at call time. The macOS app keeps keys in the login Keychain; this fork's Windows app keeps them in Windows Credential Manager as `Freefall:<ENV NAME>` and hands them only to the brain it starts. Config files only name the variable. Logs record variable names, never values. Provider error messages are reduced to the error text.
 - **Pinned dependencies.** Exact versions in `pyproject.toml`.
 
 ## What you should know
@@ -22,3 +22,4 @@ Please report privately to the maintainers (open a private security advisory on 
 - `runs/*.jsonl` contains the prompts, typed text and model output. Keep it private.
 - Exclude apps from capture with `--exclude-app <bundle id>` (for example a password manager).
 - Grant Screen Recording, Accessibility and Input Monitoring only to the terminal you run it from.
+- **Windows preview.** This fork has no releases yet. The Windows MSI is x64 only and unsigned (built by CI and published upstream, if at all); the Windows 11 ARM64 app is built from source. See `clients/windows/README.md`.

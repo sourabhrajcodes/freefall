@@ -11,6 +11,7 @@ import json
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import wave
 from email.parser import BytesParser
@@ -41,6 +42,7 @@ from freefall.decide.local import LocalDecider, risk_level
 from freefall.decide import base as dq
 
 SPANISH = "Abre una pestaña nueva."
+DEVICE = "this Mac" if sys.platform == "darwin" else "this PC"
 # How a connection to a closed loopback port fails: refused, or timed out on Windows.
 CONNECT_FAILS = ("ConnectError", "ConnectTimeout")
 
@@ -238,7 +240,7 @@ def test_cleartext_override_never_lets_local_stt_leave_the_mac(monkeypatch):
     with pytest.raises(LocalURLError, match="must listen on 127.0.0.1"):
         make_stt(cfg.stt, cfg)
     line, fix = voice_check(cfg)
-    assert line.endswith("language auto") and "REFUSED" in line and "not on this Mac" in fix
+    assert line.endswith("language auto") and "REFUSED" in line and f"not on {DEVICE}" in fix
 
 
 def test_run_with_a_remote_local_stt_url_exits_with_a_plain_message(tmp_path, monkeypatch):
@@ -420,7 +422,7 @@ def test_gemini_transcription_names_the_language_in_its_prompt():
 def test_doctor_says_whether_the_local_server_answers(offline, whisper):
     cfg = Config(stt="whisper-local", stt_language="es")
     line, fix = voice_check(cfg)
-    assert "audio stays on this Mac" in line and f"answers at {whisper.url}" in line and "Spanish" in line
+    assert f"audio stays on {DEVICE}" in line and f"answers at {whisper.url}" in line and "Spanish" in line
     assert fix is None
     assert [r["path"] for r in whisper.requests] == ["/v1/models"]  # a GET, no audio sent
 
@@ -445,7 +447,7 @@ def test_doctor_prints_the_voice_line(offline, whisper, capsys, monkeypatch):
     monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])
     assert main(["doctor", "--stt", "whisper-local", "--stt-language", "es"]) == 0
     out = capsys.readouterr().out
-    assert "Voice (speech-to-text): whisper-local, audio stays on this Mac: answers at" in out
+    assert f"Voice (speech-to-text): whisper-local, audio stays on {DEVICE}: answers at" in out
 
 
 def test_doctor_checks_on_device_stt_models(monkeypatch):

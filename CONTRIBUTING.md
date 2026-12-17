@@ -56,6 +56,34 @@ timeout on every job, no `continue-on-error`. A test that cannot pass on
 Windows yet is skipped by name in `tests/conftest.py` with its reason and
 issue, never the whole job.
 
+### Windows and PowerShell
+
+`make ci` uses `.venv/bin/python` and macOS tools, so on Windows run the same
+checks directly from PowerShell. `.github/workflows/ci.yml` is the source of
+truth; the pinned Rust toolchain is `1.98.1`.
+
+```powershell
+# Python tests (CI installs the dev extra first: python -m pip install -e ".[dev]")
+$env:PYTHONPATH="$env:PYTHONPATH;src"
+.\.venv\Scripts\python.exe -m pytest -q
+
+# Rust: format, lint with warnings denied, and tests
+cargo fmt --manifest-path clients\Cargo.toml --all --check
+cargo clippy --locked --manifest-path clients\Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --locked --manifest-path clients\Cargo.toml
+
+# Python lint, when ruff (pinned in scripts/ci/requirements-tools.txt) is on PATH
+ruff check .
+ruff format --check .
+```
+
+Client tests that start the real brain read `FREEFALL_PYTHON`; point it at the
+checkout's interpreter:
+`$env:FREEFALL_PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path`.
+The Windows desktop end-to-end tests are opt-in: set
+`$env:FREEFALL_WINDOWS_E2E = "1"` and run one test per process, as `ci.yml`
+does.
+
 
 ## Rules
 
@@ -87,4 +115,4 @@ technology choice and the first tasks per OS: `clients/MONOREPO.md`.
 
 ## Style
 
-Python 3.11+, type hints, small modules, plain docstrings that say why. Run `make ci` before sending a change.
+Python 3.11+, type hints, small modules, plain docstrings that say why. Run `make ci` (or the PowerShell checks above on Windows) before sending a change.

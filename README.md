@@ -7,7 +7,7 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/sourabhrajcodes/freefall/actions/workflows/ci.yml"><img src="https://github.com/sourabhrajcodes/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
 </p>
@@ -20,12 +20,15 @@
 
 Freefall is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
+> **Fork note.** This repository is a fork of [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) focused on the native **Windows 11 ARM64** app ([Windows (ARM64) from source](#windows-arm64-from-source)). The macOS app, DMG, one-line installer and releases live **upstream**; links to them below are marked upstream. This fork has no releases or tags yet.
+
 ## Install
 
-macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux are in preview: a Windows MSI (not signed yet) and a Linux AppImage are on the [releases page](https://github.com/walidboulanouar/freefall/releases). On Windows 11 **ARM64** (Snapdragon), build the Windows app from source — see [Windows (ARM64) from source](#windows-arm64-from-source).
+macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). The macOS app and its downloads are maintained **upstream** in [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall): the DMG and one-line installer come from upstream. Windows and Linux are previews: an unsigned x64 Windows MSI and a Linux AppImage are on the [upstream releases page](https://github.com/walidboulanouar/freefall/releases) (this fork has no releases yet). On Windows 11 **ARM64** (Snapdragon), build the Windows app from source — see [Windows (ARM64) from source](#windows-arm64-from-source).
 
 <p>
-  <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg"><img src="https://img.shields.io/badge/Download-Freefall%20for%20macOS-black?style=for-the-badge&logo=apple" alt="Download Freefall for macOS (DMG)"></a>
+  <sub><b>Upstream</b> macOS download (not this fork):</sub><br>
+  <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg"><img src="https://img.shields.io/badge/Download-Freefall%20for%20macOS-black?style=for-the-badge&logo=apple" alt="Download Freefall for macOS (DMG), upstream"></a>
 </p>
 
 <p align="center">
@@ -40,18 +43,18 @@ macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#i
   <a href="https://github.com/loootai/looot">Star looot on GitHub</a>
 </p>
 
-One line in Terminal (checks the SHA-256 before it installs anything, no sudo):
+**Upstream** macOS one-line installer (served from the upstream project's `walidboulanouar.github.io`; checks the SHA-256 before it installs anything, no sudo):
 
 ```bash
 curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh
 ```
 
-Homebrew is not published yet. Use the one-line installer or the DMG above.
+Homebrew is not published yet. On macOS use the upstream one-line installer or the DMG above.
 
-From source (needs the Command Line Tools, `xcode-select --install`, no Xcode, and Python 3.11+ or [uv](https://docs.astral.sh/uv/)):
+From source in this fork (needs the Command Line Tools, `xcode-select --install`, no Xcode, and Python 3.11+ or [uv](https://docs.astral.sh/uv/)):
 
 ```bash
-git clone https://github.com/walidboulanouar/freefall && cd freefall
+git clone https://github.com/sourabhrajcodes/freefall && cd freefall
 make app                      # Python brain in .venv + Freefall.app, one command
 open app/build/Freefall.app
 ```
@@ -61,7 +64,7 @@ open app/build/Freefall.app
 1. Drag Freefall to Applications and open it once. macOS says it cannot check it.
 2. Open System Settings > Privacy & Security and click **Open Anyway** (on macOS 14 you can instead right-click the app and choose **Open**).
 
-Once is enough. The one-line installer skips this step: it checks the download against the release's `SHA256SUMS` first and only then clears the quarantine flag on Freefall.app.
+Once is enough. The upstream one-line installer skips this step: it checks the download against the release's `SHA256SUMS` first and only then clears the quarantine flag on Freefall.app.
 
 The app starts its own brain. Onboarding asks for three permissions, lets you pick a model and paste its key (saved in your login Keychain), tells you plainly what it will send and to whom (see [What leaves your computer](#what-leaves-your-computer)), then runs a **dry run**: Freefall plans steps on your real screen and shows where it would act, and clicks nothing. No key yet? Pick **Demo**, a scripted model that needs no key and no network.
 
@@ -84,29 +87,32 @@ text provider and defaults for the others. To test just one model, use
 
 On Windows 11 on ARM64 (Snapdragon) the native Rust app (`freefall-app`) runs with the same Python brain over the loopback WebSocket. It has a light popover like the macOS app, a glass confirmation pill, and a floating companion near the pointer with six states: **Listening** (rings), **Thinking / Transcribing**, **Working**, **Paused**, **Error**, and **Done**.
 
-Requirements: Windows 11 ARM64, Rust with the `aarch64-pc-windows-msvc` toolchain (MSVC build tools), Python 3.12 and git. For ChatGPT you also need the OpenAI Codex app from the Microsoft Store, signed in with your ChatGPT account.
+Requirements: Windows 11 ARM64, Rust with the `aarch64-pc-windows-msvc` target (`rustup target add aarch64-pc-windows-msvc` if it is not installed yet) and the ARM64 MSVC build tools from Visual Studio Build Tools ("Desktop development with C++" plus a Windows 11 SDK), Python 3.12 for ARM64 from python.org (the ARM64 installer; check that `py -3.12 -c "import platform; print(platform.machine())"` prints `ARM64`) and git. For ChatGPT you also need the OpenAI Codex app from the Microsoft Store, signed in with your ChatGPT account.
 
 ```powershell
 git clone https://github.com/sourabhrajcodes/freefall freefall
 cd freefall
+rustup target add aarch64-pc-windows-msvc
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
 # optional: local, offline speech-to-text on ARM64 (parakeet:v3 / whisper:small)
-.\.venv\Scripts\python.exe -m pip install onnx-asr==0.13.0 "onnxruntime>=1.32"
-cargo build --locked --release --manifest-path clients\Cargo.toml -p freefall-windows --bin freefall-app --bin freefall-windows
+.\.venv\Scripts\python.exe -m pip install onnx-asr==0.13.0 onnxruntime==1.32.0
+cargo build --locked --release --manifest-path clients\Cargo.toml -p freefall-windows --bin freefall-app --bin freefall-windows --target aarch64-pc-windows-msvc
 .\Start-Freefall.cmd
 ```
 
-`Start-Freefall.cmd` looks for Python in `.venv` next to the checkout (or in `..\freefall\.venv`), sets `PYTHONPATH` to this checkout's `src` and starts `clients\target\release\freefall-app.exe`. To use another interpreter, set `FREEFALL_PYTHON` to a Python 3.12 that has Freefall installed. Only one copy runs; launching again brings the window forward.
+On an ARM64 PC you can omit `--target aarch64-pc-windows-msvc` to use the host default; Cargo then writes to `clients\target\release` instead of `clients\target\aarch64-pc-windows-msvc\release`.
+
+`Start-Freefall.cmd` looks for Python in `.venv` next to the checkout (or in `..\freefall\.venv`), sets `PYTHONPATH` to this checkout's `src` and starts `freefall-app.exe` from `%FREEFALL_APP%` if set, otherwise `clients\target\release\freefall-app.exe`, otherwise `clients\target\aarch64-pc-windows-msvc\release\freefall-app.exe`. Set `FREEFALL_APP` to run an app built in another folder, or `FREEFALL_PYTHON` to a Python 3.12 that has Freefall installed. Only one copy runs; launching again brings the window forward.
 
 - **Talking.** Hold **Ctrl+Space** (or press and hold the orange microphone button) while you speak, then release. If another program already owns Ctrl+Space the app falls back to **Ctrl+Shift+Space**, then **Ctrl+Alt+Space**; the key cap in the ask bar always shows the one in use. Audio is recorded locally while you hold; the first time a model or speech choice needs your OK, a disclosure dialog appears **after you release**, before any audio leaves the machine (`Cancel` discards the recording; the choice is saved for that provider and speech model).
 - **Typing.** Type in the ask bar and press **Enter** or click the orange **Send ↵** button. Replies, steps and errors appear in the **Now** card; **Stop** ends the task; pressing **Esc** twice also stops it.
-- **Modes.** Background, Dry-run, Guide and Drive (Drive must be allowed once under the gear). In Drive mode risky actions show a **Cancel / Now** confirmation pill near the pointer; the countdown defaults to 3 s and an unanswered countdown means *not done*. Touching the mouse or keyboard takes over the task.
+- **Modes.** Background, Dry-run, Guide and Drive (Drive must be allowed once under the gear). In every mode, when the brain asks before a risky action (send, delete, payment, password), a **Cancel / Now** confirmation pill appears near the pointer; the countdown is 3 s and an unanswered countdown means *not done*. Touching the mouse or keyboard takes over the task in Drive and Dry-run; in Background you can keep working in other apps. Pressing **Esc** twice stops the task.
 - **Companion.** While Freefall works, a leaf near the pointer shows the state: Listening rings → Transcribing → Thinking/Working → Paused (waiting for you) → Done or Error. It hides when the task ends.
 - **Models.** The gear opens settings: Model, API key, Speech, Connect ChatGPT, Allow Drive mode, Speak replies, Private mode. **Connect ChatGPT** checks the signed-in Store Codex app and fills in `chatgpt:gpt-6.1-terra` (no API key; click Save). Any `vendor:model` works, including `openai-compatible:...` for an OpenAI-compatible server or local model. Keys are stored in Windows Credential Manager as `Freefall:<ENV NAME>`, never in a file.
 - **Speech.** `Speech = Auto` uses `chatgpt:gpt-6.3-astra` for `chatgpt:` models (transcribed through your ChatGPT sign-in via Codex) and otherwise `parakeet:v3`. Pick `parakeet:v3` or `whisper:small` for local offline transcription, another vendor's STT model, or use a separate voice key with `FREEFALL_VOICE_<VENDOR>_API_KEY` (for example `FREEFALL_VOICE_OPENAI_API_KEY`).
-- **Settings files and tray.** Settings live in `%APPDATA%\Freefall\app.txt`; CLI brain settings in `%USERPROFILE%\.config\freefall\config.toml`. Left-click the tray icon shows or hides the window; right-click it to quit. Freefall's own windows are excluded from screen capture, so the model never sees them.
-- **Notes.** The first ask of a session starts the Python brain, so the first voice request can take 10–15 s. The preview MSI on the releases page is x64 and unsigned; this ARM64 flow is built from source. There is no auto-start entry yet, and CI currently builds/tests Windows x64 only.
+- **Settings files and tray.** Settings live in `%APPDATA%\Freefall\app.txt`; CLI brain settings in `%USERPROFILE%\.config\freefall\config.toml`. Left-click the tray icon shows or hides the window; right-click it for **Open Freefall** or **Quit**. Freefall's own windows are excluded from screen capture, so the model never sees them.
+- **Notes.** The first ask of a session starts the Python brain, so the first voice request can take 10–15 s. Upstream ships an x64, unsigned preview MSI on the [upstream releases page](https://github.com/walidboulanouar/freefall/releases); this fork has no releases yet, and this ARM64 flow is built from source. There is no auto-start entry yet, and CI currently builds/tests Windows x64 only.
 
 ## How it works
 
@@ -516,7 +522,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 **The app says it cannot find its brain.** Run `make app` in the Freefall folder (it records where the brain lives), then click Retry. `make doctor` explains anything else that is missing.
 
-**Windows or Linux?** In preview. Freefall runs on macOS 14 or later, and v0.2.0 adds a Windows preview (an MSI installer, not signed yet) and a Linux preview (an AppImage for X11 and Wayland), on the [releases page](https://github.com/walidboulanouar/freefall/releases). Windows 11 ARM64 can run the Windows app built from source — see [Windows (ARM64) from source](#windows-arm64-from-source). Both still need more testing on real machines, so expect rough edges and please report what you find.
+**Windows or Linux?** In preview. Freefall runs on macOS 14 or later, and v0.2.0 adds a Windows preview (an MSI installer, not signed yet) and a Linux preview (an AppImage for X11 and Wayland), published by upstream on the [upstream releases page](https://github.com/walidboulanouar/freefall/releases); this fork has no releases yet. Windows 11 ARM64 can run the Windows app built from source — see [Windows (ARM64) from source](#windows-arm64-from-source). Both still need more testing on real machines, so expect rough edges and please report what you find.
 
 <a id="intel-mac"></a>**Intel Mac?** Not supported in v0.2.0, and not tested. `Freefall-macOS.dmg` is built for Apple silicon only. A source install (`make app`) stops at the `cryptography` package: since version 49 it ships no ready-made wheel for Intel Macs, so pip builds it, which needs a Rust toolchain and OpenSSL 3 (macOS only has LibreSSL). Freefall does not pin an older `cryptography` because those versions have known security advisories. To try anyway, at your own risk: install Rust with [rustup](https://rustup.rs) and OpenSSL 3 (for example Homebrew's `openssl@3` formula), then run `export OPENSSL_DIR="$(brew --prefix openssl@3)"` and `make app` (the [cryptography install docs](https://cryptography.io/en/latest/installation/#building-cryptography-on-macos) have the details). Other parts may still not work on an Intel Mac.
 

@@ -43,19 +43,22 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 menu-bar popover:
 
 - **Icon in the notification area.** Click it to show or hide the window;
-  right-click for Quit. Closing the window only hides it.
-- **Ask field and history.** Type a request and press Enter or click the
-  orange **Send ↵** button that replaces the key cap while there is text;
-  replies, results and errors are listed in the Now card. Stop ends the task.
+  right-click for **Open Freefall** and **Quit**. Closing the window only hides
+  it.
+- **Ask field and Now card.** Type a request and press Enter or click the
+  orange **Send ↵** button that replaces the key cap while there is text. The
+  **Now** task card shows the task's steps, timings and notes; Stop ends the
+  task. Session messages are logged inside the card; there is no separate
+  history window yet.
 - **Mode.** Background, Dry-run, Guide and Drive as a segmented control;
   Drive appears only after "Allow Drive mode" is checked, saved and
   confirmed once.
-- **Confirmations.** When the brain asks before a send, delete, payment or
-  password, a glass pill floats near the pointer with a countdown (3 s, the
-  macOS default; capped by the app), the summary, Cancel and Now. Now does
-  it; Cancel, right-clicking the pill, closing it or the end of the countdown
-  does not. Drag the pill by its body to move it. Esc twice or a takeover
-  while it waits turns a Now into a no.
+- **Confirmations.** In every mode, when the brain asks before a send,
+  delete, payment or password, a glass pill floats near the pointer with a
+  countdown (3 s, the macOS default; capped by the app), the summary, Cancel
+  and Now. Now does it; Cancel, right-clicking the pill, closing it or the end
+  of the countdown does not. Drag the pill by its body to move it. Esc twice
+  or a takeover while it waits turns a Now into a no.
 - **Companion.** A per-pixel-alpha leaf and label near the pointer shows the
   state: Listening (rings), Transcribing/Thinking, Working, Paused, Error or
   Done. Before a pointer command runs, its text is shown at the spot it will
@@ -77,19 +80,24 @@ menu-bar popover:
   sent anywhere).
 - **The brain.** When nothing answers on `127.0.0.1:8765`, the app starts the
   installed brain (`brain\python\python.exe -I -B -m freefall.cli serve`, next
-  to `bin\`), or, from a source checkout, the Python in `FREEFALL_PYTHON`,
-  and stops it on Quit. A brain you started yourself is used as is.
+  to `bin\`), or, from a source checkout, the Python in `FREEFALL_PYTHON`.
+  A brain already listening on `127.0.0.1:8765` is reused; Quit stops only a
+  brain the app started.
 - **Disclosure.** Before the first frame or recording goes to a provider, the
   app says what is sent and to whom, and asks once per provider and speech
   model (saved as `disclosed_to`). For push to talk the dialog is shown after
   you release the keys, so it never interrupts holding them. Configurable
   OpenAI-compatible servers ask once per session.
-- **Launcher.** `Start-Freefall.cmd` at the repository root starts
-  `clients\target\release\freefall-app.exe` with `FREEFALL_PYTHON` (from
-  `.venv` next to the checkout, or `..\freefall\.venv`), `PYTHONPATH` set to
-  this checkout's `src` and `PYTHONSAFEPATH=1`. Only one copy runs; launching
-  again brings the window forward. The window opens topmost; the tray icon
-  toggles it and its menu has Quit.
+- **Launcher.** `Start-Freefall.cmd` at the repository root resolves
+  `freefall-app.exe` in this order: `%FREEFALL_APP%` if set, then
+  `clients\target\release\freefall-app.exe`, then
+  `clients\target\aarch64-pc-windows-msvc\release\freefall-app.exe`; if none
+  exists it prints how to build or set `FREEFALL_APP` and exits with 1. It
+  runs the app with `FREEFALL_PYTHON` (from `.venv` next to the checkout, or
+  `..\freefall\.venv`), `PYTHONPATH` set to this checkout's `src` and
+  `PYTHONSAFEPATH=1`. Only one copy runs; launching again brings the window
+  forward. The window opens topmost; the tray icon toggles it and its menu
+  has **Open Freefall** and **Quit**.
 
 - **Which app.** "Private mode" names one app (as `--private`): only its
   windows are captured and read. Without one, Background works in the app
@@ -111,15 +119,23 @@ model never sees them. Frames are sent only while a task runs.
 ### From source on Windows 11 ARM64
 
 ```powershell
+rustup target add aarch64-pc-windows-msvc
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
 # optional, local offline speech-to-text on ARM64:
-.\.venv\Scripts\python.exe -m pip install onnx-asr==0.13.0 "onnxruntime>=1.32"
+.\.venv\Scripts\python.exe -m pip install onnx-asr==0.13.0 onnxruntime==1.32.0
 cargo build --locked --release --manifest-path clients\Cargo.toml -p freefall-windows --bin freefall-app --bin freefall-windows
 .\Start-Freefall.cmd
 ```
 
-Requires Rust with the `aarch64-pc-windows-msvc` toolchain and Python 3.12.
+Requires Rust with the `aarch64-pc-windows-msvc` target, the MSVC ARM64 build
+tools and a Windows 11 SDK (Visual Studio Build Tools, "Desktop development
+with C++"), Python 3.12 for ARM64 from python.org (the ARM64 installer;
+`py -3.12 -c "import platform; print(platform.machine())"` prints `ARM64`),
+and git. On an ARM64 PC the build above uses the host default and writes
+`clients\target\release`; add `--target aarch64-pc-windows-msvc` to build
+explicitly into `clients\target\aarch64-pc-windows-msvc\release`.
+`Start-Freefall.cmd` checks `FREEFALL_APP`, then both of those folders.
 New Windows source files: `clients/windows/src/win/aa.rs` (GDI+ flat FFI,
 antialiased primitives and per-pixel-alpha `Surface` for the glass pill and
 companion), `clients/core/src/windows_launch.rs` (`open` via
@@ -127,9 +143,10 @@ companion), `clients/core/src/windows_launch.rs` (`open` via
 `IApplicationActivationManager` for Store apps) and
 `src/freefall/windows_chatgpt.py` (the Connect ChatGPT readiness probe).
 The upstream `local-stt` extra pins `onnxruntime==1.23.2`, which has no
-Windows ARM64 wheel; install `onnx-asr==0.13.0` with a newer `onnxruntime`
-as above for `parakeet:v3` / `whisper:small`. The preview MSI is x64 only;
-there is no ARM64 CI job yet (`windows-latest` is x64).
+Windows ARM64 wheel; install `onnx-asr==0.13.0` and `onnxruntime==1.32.0`
+exactly as above for `parakeet:v3` / `whisper:small`. The MSI is an unsigned
+x64-only preview built by CI (this fork has no releases yet); there is no
+ARM64 CI job yet (`windows-latest` is x64).
 
 ## What each part does
 
@@ -152,8 +169,10 @@ batch never runs and held keys are let go.
 
 Esc twice may not reach Freefall while a window running as administrator
 has focus: Windows does not pass input meant for an elevated window to a
-non-elevated process's hooks. Click a normal window first, or close the
-terminal running `freefall-windows`. The client says so before the first frame.
+non-elevated process's hooks. The app uses the same hooks, so this applies
+to `freefall-app` as well as the CLI. Click a normal window first, or close
+the terminal running `freefall-windows`. The client says so before the first
+frame.
 
 Drive mode needs a consent UI the headless binary does not have, so
 `freefall-windows` refuses `--mode drive` today (TODO in
@@ -238,8 +257,8 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   dry-run. `cmd.exe` runs both launchers, so no new program ships for them;
   the build writes them with CRLF line ends. Apps and features lists Freefall
   with links to the project and its issues, and removes it.
-- **Install check.** The `msi` CI job and the release job run
-  `packaging/check-msi.ps1` on the runner after the build. It installs the
+- **Install check.** The `msi` CI job runs `packaging/check-msi.ps1` on the
+  runner after the build. It installs the
   MSI silently and checks the Apps and features entry (name, version,
   publisher, uninstall command), the Start menu entry and its target, the
   installed files, that the installed brain imports, and, with the PATH a
@@ -296,7 +315,13 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   folder or the cargo home.
 
 It builds a file; it does not sign, upload or publish. The `msi` CI job runs it
-on every pull request, with Python 3.13 as the host.
+on every pull request, with Python 3.13 as the host. It builds the x64 MSI only
+and refuses to run on an ARM64 machine (use the ARM64 source build above).
+
+Local MSI build needs PowerShell 7 (`pwsh`), the .NET SDK (for
+`dotnet tool install ... wix`), a host Python 3.13 of the same minor version as
+the bundled one, and administrator rights to install the per-machine MSI for a
+test (`msiexec /i`):
 
 ```
 pwsh clients/windows/packaging/build-msi.ps1 -HostPython python

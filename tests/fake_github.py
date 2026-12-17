@@ -16,6 +16,7 @@ import argparse
 import base64
 import hashlib
 import json
+import re
 import sys
 import threading
 import time
@@ -121,6 +122,25 @@ def write_release(
 
 
 # ------------------------------------------------------------------- server
+_SAFE_PART = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def release_file(root: Path, tag: str, name: str) -> Path | None:
+    """The release file under `root`, or None when the URL parts are not plain
+    file names that stay inside the feed folder."""
+    if not (_SAFE_PART.match(tag) and _SAFE_PART.match(name)):
+        return None
+    if tag in {".", ".."} or name in {".", ".."}:
+        return None
+    base = root.resolve()
+    candidate = (base / tag / name).resolve()
+    try:
+        candidate.relative_to(base)
+    except ValueError:
+        return None
+    return candidate
+
+
 class FakeGitHub:
     """Serves `root` on 127.0.0.1. `requests` records (method, path, headers, body length)."""
 
@@ -155,8 +175,8 @@ class FakeGitHub:
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
-                    f = outer.root / tag / name
-                    if "/" not in name and ".." not in tag and f.is_file():
+                    f = release_file(outer.root, tag, name)
+                    if f is not None and f.is_file():
                         return self._send(f.read_bytes(), "application/octet-stream")
                 self._send(b"not found", "text/plain", 404)
 

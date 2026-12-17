@@ -659,21 +659,20 @@ impl CardModel {
     }
 
     /// The person answered: an approved wait becomes the active step, a
-    /// declined one fails as not confirmed.
+    /// declined one fails as not confirmed. Only the latest waiting step is
+    /// resolved: an older superseded row keeps its history.
     pub fn apply_confirm_result(&mut self, approved: bool) {
-        for s in &mut self.steps {
-            if s.status != StepStatus::Waiting {
-                continue;
-            }
-            s.wait_seconds = None;
-            s.wait_until = None;
-            if approved {
-                s.status = StepStatus::Active;
-            } else {
-                s.status = StepStatus::Failed;
-                s.ok = false;
-                s.error = Some("Not confirmed".into());
-            }
+        let Some(s) = self.steps.iter_mut().rev().find(|s| s.status == StepStatus::Waiting) else {
+            return;
+        };
+        s.wait_seconds = None;
+        s.wait_until = None;
+        if approved {
+            s.status = StepStatus::Active;
+        } else {
+            s.status = StepStatus::Failed;
+            s.ok = false;
+            s.error = Some("Not confirmed".into());
         }
     }
 
@@ -724,6 +723,18 @@ impl CardModel {
                 s.wait_seconds = None;
                 s.wait_until = None;
             }
+        }
+    }
+
+    /// The task ended without a `task.updated` done/stopped (Stop button, Esc
+    /// twice, Paused/Listening, mode or settings change): finish running steps
+    /// and stop the card's timer. A later `task.updated` done/stopped still
+    /// updates the state and title; an already finished card is left alone.
+    pub fn stop(&mut self, now: Instant) {
+        self.finish_unfinished();
+        if self.is_active() {
+            self.state = "stopped".into();
+            self.ended = Some(now);
         }
     }
 
@@ -1608,5 +1619,47 @@ mod tests {
         assert!(describe(&commands).is_none());
         assert_eq!(task_id_string(&serde_json::json!(12)), "12");
         assert_eq!(task_id_string(&serde_json::json!("x")), "x");
+    }
+
+    #[test]
+    fn stop_ends_an_active_card_and_keeps_finished_cards() {
+        let t0 = Instant::now();
+        let mut card = CardModel::demo(t0);
+        card.apply_confirm_result(true);
+        card.stop(t0 + Duration::from_secs(2));
+        assert!(!card.is_active());
+        assert_eq!(card.state, "stopped");
+        assert_eq!(card.ended, Some(t0 + Duration::from_secs(2)));
+        assert_eq!(card.elapsed_text(t0 + Duration::from_secs(60)), "0:08");
+        assert_eq!(card.steps[3].status, StepStatus::Todo, "active step becomes todo");
+        assert_eq!(card.steps[0].status, StepStatus::Done, "finished steps stay done");
+
+        let mut done = CardModel::demo(t0);
+        done.apply_task(
+            &task_update("demo", "done", "Search for Jev"),
+            t0 + Duration::from_secs(3),
+        );
+        done.stop(t0 + Duration::from_secs(9));
+        assert_eq!(done.state, "done");
+        assert_eq!(done.ended, Some(t0 + Duration::from_secs(3)));
+
+        let mut notes_only = CardModel::default();
+        notes_only.apply_note("hello");
+        notes_only.stop(t0 + Duration::from_secs(1));
+        assert_eq!(notes_only.state, "");
+        assert!(!notes_only.is_active());
+        assert_eq!(notes_only.ended, None);
+    }
+
+    #[test]
+    fn confirm_result_resolves_only_the_latest_waiting_step() {
+        let t0 = Instant::now();
+        let mut card = CardModel::demo(t0);
+        card.apply_waiting(Some("c5"), "Delete it", t0 + Duration::from_secs(5), t0);
+        card.apply_confirm_result(false);
+        assert_eq!(card.steps[3].status, StepStatus::Waiting, "older waiting row untouched");
+        let latest = card.steps.iter().find(|s| s.id == "c5").unwrap();
+        assert_eq!(latest.status, StepStatus::Failed);
+        assert_eq!(latest.error.as_deref(), Some("Not confirmed"));
     }
 }

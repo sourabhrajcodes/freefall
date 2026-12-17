@@ -112,7 +112,7 @@ def find(cli: AgentCLI, env: dict[str, str] | None = None, home: Path | None = N
     env = os.environ if env is None else env
     if cli.id == "codex":
         return chatgpt.find_codex(None, env=env, home=home)
-    if chatgpt.ownership_issue():
+    if os.name == "nt" or chatgpt.ownership_issue():
         return None
     seen: set[str] = set()
     for folder in [*chatgpt._candidate_dirs(home or Path.home()), *chatgpt._path_dirs(env)]:

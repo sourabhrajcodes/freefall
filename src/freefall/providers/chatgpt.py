@@ -122,7 +122,7 @@ _BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 _V1_APPROVALS = {"execCommandApproval", "applyPatchApproval"}
 _V2_APPROVALS = {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}
 
-SIGN_IN_HINT = "Run `codex login` in Terminal and choose Sign in with ChatGPT."
+SIGN_IN_HINT = "Sign in with ChatGPT in the OpenAI Codex app (or run `codex login` in a terminal), then retry."
 INSTALL_HINT = (
     "Freefall could not find a trusted Codex CLI. Install it yourself (see developers.openai.com/codex), "
     "run `codex login`, or set codex_bin / FREEFALL_CODEX_BIN to its absolute path "
@@ -154,7 +154,10 @@ def _candidate_dirs(home: Path) -> list[str]:
 
 
 def ownership_issue() -> str | None:
-    """No POSIX ownership checks on this platform, so an arbitrary CLI cannot be trusted."""
+    """No POSIX ownership checks on this platform, so an arbitrary CLI cannot be trusted.
+    On Windows only the Store package is trusted, so a missing Codex is just not found."""
+    if os.name == "nt":
+        return None
     if not hasattr(os, "getuid"):
         return (
             "Freefall could not find a trusted Codex CLI because file ownership checks "
@@ -165,7 +168,7 @@ def ownership_issue() -> str | None:
 
 def _safe_owner(path: Path) -> bool:
     """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
-    if ownership_issue():
+    if os.name == "nt" or ownership_issue() or not hasattr(os, "getuid"):
         return False
     try:
         st = path.stat()
@@ -214,11 +217,14 @@ _STORE_CODEX_CACHE: str | None = None
 def _store_codex() -> str | None:
     """Resolve only the registered Microsoft Store package for OpenAI Codex.
 
-    A successful path is cached for the life of the process; failures are not
-    cached, so installing Codex and retrying works."""
+    A successful path is cached, but re-checked on each use: Store updates
+    move the versioned path. Failures are not cached, so installing Codex and
+    retrying works."""
     global _STORE_CODEX_CACHE
     if _STORE_CODEX_CACHE is not None:
-        return _STORE_CODEX_CACHE
+        if os.path.isfile(_STORE_CODEX_CACHE):
+            return _STORE_CODEX_CACHE
+        _STORE_CODEX_CACHE = None
     found = _store_codex_uncached()
     if found is not None:
         _STORE_CODEX_CACHE = found
@@ -361,6 +367,8 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
             argv,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             stdin=subprocess.DEVNULL,
             env=child_env(argv[0]),
@@ -662,15 +670,16 @@ class CodexClient:
         rid = self._next
         fut = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
-        await self.t.send({"method": method, "id": rid, "params": params})
         try:
+            await self.t.send({"method": method, "id": rid, "params": params})
             # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
             # cancel that lands as the reply arrives (see stream()).
             async with asyncio.timeout(timeout):
                 msg = await fut
         except TimeoutError as exc:
-            self._pending.pop(rid, None)
             raise ProviderError(f"the Codex CLI did not answer {method} in {timeout:.0f} s") from exc
+        finally:
+            self._pending.pop(rid, None)
         if "error" in msg:
             err = msg["error"] if isinstance(msg["error"], dict) else {}
             raise ProviderError(f"Codex {method} failed: {str(err.get('message') or 'error')[:200]}")

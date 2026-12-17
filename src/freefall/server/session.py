@@ -275,6 +275,9 @@ class Session:
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
+        # Speech-to-text for the configured spec, kept so a provider-backed
+        # recognizer (ChatGPT) reuses its client across utterances.
+        self._stt_cache: tuple[str, object] | None = None
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -564,12 +567,19 @@ class Session:
             self.early.cancel()
             self.early = None
 
+    def _speech(self):
+        """Speech-to-text for this session, rebuilt only when cfg.stt changes."""
+        spec = self.cfg.stt
+        if self._stt_cache is None or self._stt_cache[0] != spec:
+            self._stt_cache = (spec, make_stt(spec, self.cfg))
+        return self._stt_cache[1]
+
     def feed_early(self, payload):
         if self.early is None:
             try:
                 if not early_enabled(self.cfg):
                     return
-                self.early = EarlyTranscriber(make_stt(self.cfg.stt, self.cfg), 24000)
+                self.early = EarlyTranscriber(self._speech(), 24000)
             except Exception:
                 return  # a bad setting or STT: transcribe at release as before
         self.early.feed(payload, self.audio)
@@ -586,7 +596,7 @@ class Session:
                     self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
             if text is None:
                 # Silence is never transcribed (nor sent to a cloud speech service).
-                text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
+                text = await self._speech().transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)

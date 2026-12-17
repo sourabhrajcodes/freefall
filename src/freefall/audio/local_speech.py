@@ -34,16 +34,36 @@ THREADS = 4  # more is slower for Parakeet on the machines measured
 CHUNK = 1 << 20
 
 
-UNSUPPORTED = (
-    "On-device speech needs Python 3.12 or 3.13; Freefall runs on "
-    f"{sys.version_info[0]}.{sys.version_info[1]} here. Install Python 3.13, delete the .venv folder in the Freefall folder, then run: make app"
-)
+if sys.platform == "darwin":
+    UNSUPPORTED = (
+        "On-device speech needs Python 3.12 or 3.13; Freefall runs on "
+        f"{sys.version_info[0]}.{sys.version_info[1]} here. Install Python 3.13, delete the .venv folder in the Freefall folder, then run: make app"
+    )
 
+    NO_RUNTIME = (
+        "On-device speech is not part of this brain (the local-stt extra). Freefall.dmg includes it; "
+        "for a source install with Python 3.12 or 3.13, run in the Freefall folder: make app"
+    )
+elif sys.platform == "win32":
+    UNSUPPORTED = (
+        "On-device speech needs Python 3.12 or 3.13; Freefall runs on "
+        f"{sys.version_info[0]}.{sys.version_info[1]} here. Install Python 3.12 or 3.13, delete the .venv folder in the Freefall folder, then recreate the venv"
+    )
 
-NO_RUNTIME = (
-    "On-device speech is not part of this brain (the local-stt extra). Freefall.dmg includes it; "
-    "for a source install with Python 3.12 or 3.13, run in the Freefall folder: make app"
-)
+    NO_RUNTIME = (
+        "On-device speech is not part of this brain (the local-stt extra). Install onnx-asr and onnxruntime in the brain's Python "
+        "(pip install onnx-asr==0.13.0 onnxruntime==1.32.0; on ARM64 the pinned onnxruntime 1.23.2 has no wheel), then retry"
+    )
+else:
+    UNSUPPORTED = (
+        "On-device speech needs Python 3.12 or 3.13; Freefall runs on "
+        f"{sys.version_info[0]}.{sys.version_info[1]} here. Install Python 3.12 or 3.13, delete the .venv folder in the Freefall folder, then recreate the venv"
+    )
+
+    NO_RUNTIME = (
+        "On-device speech is not part of this brain (the local-stt extra). Install onnx-asr and onnxruntime in the brain's Python "
+        "(pip install onnx-asr==0.13.0 onnxruntime==1.32.0), then retry"
+    )
 
 
 class LocalSpeechError(RuntimeError):

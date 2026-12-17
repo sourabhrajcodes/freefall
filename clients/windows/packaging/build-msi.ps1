@@ -40,6 +40,15 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+# This script builds the x64 MSI only (x64 embeddable Python, x64 wheels,
+# -arch x64). Refuse early on any other architecture instead of staging the
+# wrong wheels into embed-amd64.
+# TODO: add a native ARM64 MSI path (arm64 embeddable Python and wheels, -arch arm64).
+$OsArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+if ($OsArch -ne 'X64') {
+  throw "build-msi.ps1 builds the x64 MSI only; this machine is $OsArch. Build the ARM64 app from source instead: clients/windows/README.md"
+}
+
 $Here = $PSScriptRoot
 $Root = (Resolve-Path -LiteralPath (Join-Path $Here "..\..\..")).Path
 $Out = Join-Path $Here "out"

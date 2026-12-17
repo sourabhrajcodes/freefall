@@ -485,9 +485,9 @@ class ChatGPTSpeech:
                         if item["type"] == "agentMessage":
                             final = item.get("text")
                     elif event == "turn/completed" and payload["turn"]["id"] == turn:
+                        turn = None  # any completed turn needs no interrupt in finally
                         if payload["turn"]["status"] != "completed" or not final:
                             raise ProviderError("ChatGPT audio input failed")
-                        turn = None
                         try:
                             transcript = json.loads(final)["transcript"]
                         except (ValueError, KeyError, TypeError):
@@ -500,7 +500,7 @@ class ChatGPTSpeech:
             if turn and not getattr(client, "closed", False):
                 try:
                     async with asyncio.timeout(1.0):
-                        await client.request("turn/interrupt", {"threadId": thread, "turnId": turn}, timeout=3)
+                        await client.request("turn/interrupt", {"threadId": thread, "turnId": turn}, timeout=0.8)
                 except (ProviderError, TimeoutError, asyncio.TimeoutError, OSError, ConnectionError):
                     pass
 

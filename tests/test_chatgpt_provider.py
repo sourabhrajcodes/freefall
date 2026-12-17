@@ -138,24 +138,37 @@ def test_store_codex_explicit_path_is_stripped(monkeypatch, tmp_path):
     assert chatgpt.find_codex(env={"FREEFALL_CODEX_BIN": "   "}) == exe
 
 
-def test_store_codex_caches_success_only(monkeypatch):
-    exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_2p2nqsd0c76g0\app\resources\codex.exe"
+def test_store_codex_caches_success_and_rediscovers_after_update(monkeypatch, tmp_path):
+    first = tmp_path / "v1" / "codex.exe"
+    second = tmp_path / "v2" / "codex.exe"
+    for path in (first, second):
+        path.parent.mkdir()
+        path.write_bytes(b"")
+    exe, exe2 = str(first), str(second)
     monkeypatch.setattr(chatgpt, "_store_codex", _REAL_STORE_CODEX)
     monkeypatch.setattr(chatgpt, "_STORE_CODEX_CACHE", None, raising=False)
+    results = [exe, exe2]
     calls = []
 
     def fake():
         calls.append(1)
-        return exe
+        return results.pop(0)
 
     monkeypatch.setattr(chatgpt, "_store_codex_uncached", fake)
     assert chatgpt._store_codex() == exe
     assert chatgpt._store_codex() == exe
     assert len(calls) == 1
+    # A Store update moves the versioned folder: the cached path is stale.
+    first.unlink()
+    assert chatgpt._store_codex() == exe2
+    assert len(calls) == 2
+    assert chatgpt._STORE_CODEX_CACHE == exe2
 
 
-def test_store_codex_does_not_cache_failure(monkeypatch):
-    exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_2p2nqsd0c76g0\app\resources\codex.exe"
+def test_store_codex_does_not_cache_failure(monkeypatch, tmp_path):
+    exe_path = tmp_path / "codex.exe"
+    exe_path.write_bytes(b"")
+    exe = str(exe_path)
     monkeypatch.setattr(chatgpt, "_store_codex", _REAL_STORE_CODEX)
     monkeypatch.setattr(chatgpt, "_STORE_CODEX_CACHE", None, raising=False)
     results = [None, exe]
@@ -206,19 +219,34 @@ def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("PATH", str(exe.parent))
     monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
+    cfg = Config(provider="codex:", codex_bin=str(exe))
+    if sys.platform == "win32":
+        # Windows trusts only the Store package; a missing Codex is simply not found.
+        assert chatgpt.ownership_issue() is None
+        assert chatgpt.find_codex() is None
+        assert chatgpt.find_codex(cfg) is None
+        line, fix = chatgpt_plan_check(Config(provider="fake:demo"), status=unexpected_status)
+        assert "Codex CLI not found" in line and "ownership" not in line
+        assert fix is None
+        selected_line, fix = chatgpt_plan_check(cfg, status=unexpected_status)
+        assert selected_line == line
+        assert fix == chatgpt.INSTALL_HINT and "ownership" not in fix
+        assert chatgpt_plan_check(Config(provider="chatgpt:"), status=unexpected_status) == (line, fix)
+        with pytest.raises(ProviderError, match="Microsoft Store"):
+            collect(get_provider("codex:", cfg))
+        return
 
     assert chatgpt.find_codex() is None
     assert chatgpt.trusted_executable(exe) is None
     line, fix = chatgpt_plan_check(Config(provider="fake:demo"), status=unexpected_status)
     assert "lookup skipped" in line and "ownership" in line and "not found" not in line
     assert fix is None
-    cfg = Config(provider="codex:", codex_bin=str(exe))
     assert chatgpt.find_codex(cfg) is None
     selected_line, fix = chatgpt_plan_check(cfg, status=unexpected_status)
     assert selected_line == line
     assert fix and "Choose another provider" in fix and "could not find" not in fix
     assert chatgpt_plan_check(Config(provider="chatgpt:"), status=unexpected_status) == (line, fix)
-    with pytest.raises(ProviderError, match="Microsoft Store" if sys.platform == "win32" else "ownership"):
+    with pytest.raises(ProviderError, match="ownership"):
         collect(get_provider("codex:", cfg))
 
 
@@ -354,6 +382,40 @@ def test_doctor_missing_cli_with_ownership_checks(monkeypatch, provider):
         assert fix is None
     else:
         assert fix == chatgpt.INSTALL_HINT and "Install it yourself" in fix and "never" not in fix
+
+
+def test_run_decodes_non_utf8_output_without_raising():
+    code = "import sys; sys.stdout.buffer.write(b'ok\\xff\\xfe'); sys.stderr.buffer.write(b'bad\\x80')"
+    r = chatgpt._run([sys.executable, "-c", code])
+    assert r is not None and r.returncode == 0
+    assert r.stdout == "ok\ufffd\ufffd"
+    assert "\ufffd" in r.stderr
+
+
+def test_a_timed_out_or_cancelled_request_leaves_nothing_pending():
+    class Silent(chatgpt.Transport):
+        async def send(self, msg):
+            pass
+
+        async def recv(self):
+            return None
+
+        async def close(self):
+            pass
+
+    async def go():
+        client = chatgpt.CodexClient(Silent())
+        with pytest.raises(ProviderError, match="did not answer ping"):
+            await client.request("ping", {}, timeout=0.01)
+        assert client._pending == {}
+        task = asyncio.create_task(client.request("ping", {}, timeout=5))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert client._pending == {}
+
+    asyncio.run(go())
 
 
 def test_chatgpt_needs_no_api_key_and_no_model():

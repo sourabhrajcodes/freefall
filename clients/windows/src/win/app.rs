@@ -297,6 +297,9 @@ struct Ui {
     /// chatter (Starting the brain, Connected, Listening) must not hide the
     /// "Transcribing" companion; expires so a lost reply cannot stick.
     talk_until: Option<Instant>,
+    /// A released recording was handed to the worker and its transcript has not
+    /// come back yet: block a new hold even though `released` was taken.
+    awaiting_transcript: bool,
     /// The settings sheet behind the gear is open (window taller).
     settings_open: bool,
     /// Companion state bubble: (state, label, hide at). Drawn by the overlay window.
@@ -386,7 +389,8 @@ pub fn read_key(env: &str) -> Option<String> {
             }
         }
         let _guard = CredGuard(cred);
-        let c = &*cred;
+        // `as_ref` is the null-checked way to borrow the out pointer CredReadW filled.
+        let c = cred.as_ref()?;
         if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
             return None;
         }
@@ -461,12 +465,11 @@ fn kill_on_close_job() -> Result<HANDLE, String> {
     }
 }
 
-/// Only a server we launch can guarantee the selected voice destination.
+/// Start a brain unless one is already listening on the loopback port. A brain
+/// the user (or another Freefall) started is used as is and not killed on exit.
 fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi)) -> Result<Option<Brain>, String> {
     if brain_up() {
-        return Err(
-            "Another Freefall server is running. Close it before using the selected task and speech models.".into(),
-        );
+        return Ok(None);
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let (python, args) = app::brain_launch(&exe, &settings.model, &|k| std::env::var(k).ok(), &|p| p.exists())
@@ -655,18 +658,33 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
             Some(ToWorker::Quit) => break,
             Some(ToWorker::Target(h)) => front = h,
             Some(ToWorker::Task(text)) => {
+                if active {
+                    ui(ToUi::Line("A task is already running. Press Stop first.".into()));
+                    continue;
+                }
                 start(&mut client, &mut brain, &mut bound);
                 if let Some(c) = client.as_mut() {
-                    match c.capture_once().and_then(|_| c.send_text(&text)) {
+                    let mut send = || -> Result<(), String> {
+                        if !c.capture_once()? {
+                            return Err("Screen capture is not allowed right now, so the task was not sent.".into());
+                        }
+                        c.send_text(&text)
+                    };
+                    match send() {
                         Ok(()) => (active, last_frame) = (true, Instant::now()),
                         Err(e) => {
                             ui(ToUi::Line(e));
                             client = None;
+                            active = false;
                         }
                     }
                 }
             }
             Some(ToWorker::Voice(pcm, pointer)) => {
+                if active {
+                    ui(ToUi::Line("A task is already running. Press Stop first.".into()));
+                    continue;
+                }
                 start(&mut client, &mut brain, &mut bound);
                 if let Some(c) = client.as_mut() {
                     // Do not wait for server events between individual WASAPI packets.
@@ -674,7 +692,11 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                         for chunk in pcm.chunks(4800) {
                             c.send_audio(chunk)?;
                         }
-                        c.capture_once()?;
+                        if !c.capture_once()? {
+                            return Err(
+                                "Screen capture is not allowed right now, so the voice request was not sent.".into(),
+                            );
+                        }
                         c.end_audio(pointer)
                     };
                     match send() {
@@ -700,11 +722,15 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
             Some(ToWorker::Mode(m)) => {
                 settings.mode = m;
                 client = None;
+                active = false;
+                ui(ToUi::Idle);
             }
             Some(ToWorker::Reconfigure(s)) => {
                 settings = s;
                 client = None;
                 brain = None; // Reload both models and any updated credentials.
+                active = false;
+                ui(ToUi::Idle);
             }
             None => {}
         }
@@ -809,6 +835,17 @@ fn record(stop: Arc<AtomicBool>) -> Result<Vec<u8>, String> {
             return Ok(pcm);
         }
         client.Start().map_err(e("start"))?;
+        // Stop capture on every exit from this scope, including error `?` returns.
+        struct StopOnDrop<'a>(&'a IAudioClient);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                // SAFETY: the client is alive for the guard's lifetime.
+                unsafe {
+                    let _ = self.0.Stop();
+                }
+            }
+        }
+        let _stop_guard = StopOnDrop(&client);
         let started = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             if started.elapsed() >= Duration::from_secs(120) {
@@ -833,7 +870,6 @@ fn record(stop: Arc<AtomicBool>) -> Result<Vec<u8>, String> {
                 pcm.extend_from_slice(&chunk);
             }
         }
-        let _ = client.Stop();
     }
     Ok(pcm)
 }
@@ -891,19 +927,21 @@ fn cancel_talk(ui: &mut Ui) {
     ui.released = None;
     ui.talk_overlay = false;
     ui.talk_until = None;
+    ui.awaiting_transcript = false;
     clear_companion(ui);
 }
 
 fn talk_start(ui: &mut Ui, mouse: bool) {
-    if ui.talking.is_some() || ui.stopping {
+    if ui.talking.is_some() || ui.stopping || ui.card.is_active() {
         return;
     }
-    if ui.released.is_some() {
+    if ui.awaiting_transcript {
         // Only a genuinely pending transcription blocks a new hold; anything
         // else is stale state that must not wedge push to talk.
         if ui.talk_overlay && matches!(ui.talk_until, Some(u) if Instant::now() < u) {
             return;
         }
+        ui.awaiting_transcript = false;
         ui.released = None;
         ui.talk_overlay = false;
         ui.talk_until = None;
@@ -952,6 +990,7 @@ fn talk_poll(ui: &mut Ui) {
         set_status(ui, "Transcribing");
         ui.talk_overlay = true;
         ui.talk_until = Some(Instant::now() + Duration::from_secs(75));
+        ui.awaiting_transcript = true;
         set_companion(ui, "Thinking", "Transcribing".into(), None);
     }
 }
@@ -980,6 +1019,7 @@ fn recorded(ui: &mut Ui, id: u64, result: Result<Vec<u8>, String>) {
             // Prefer the pointer saved at release; if a late worker line raced
             // ahead of the recording thread, the current pointer is just as good.
             let pointer = ui.released.take().flatten().or_else(cursor_point);
+            ui.awaiting_transcript = true;
             let _ = ui.worker.send(ToWorker::Target(ui.front));
             if ui.worker.send(ToWorker::Voice(pcm, pointer)).is_ok() {
                 return;
@@ -1593,6 +1633,10 @@ fn on_command(ui: &mut Ui, id: i32, code: u32) {
             if text.is_empty() {
                 return;
             }
+            if ui.card.is_active() {
+                history(ui, "A task is still running. Press Stop first.");
+                return;
+            }
             if !confirm_provider(ui) {
                 return;
             }
@@ -1874,6 +1918,7 @@ fn companion_tick(ui: &mut Ui) {
     if matches!(ui.talk_until, Some(until) if Instant::now() >= until) {
         ui.talk_until = None;
         ui.talk_overlay = false;
+        ui.awaiting_transcript = false;
         ui.released = None;
         if let Some(stop) = ui.talking.take() {
             stop.store(true, Ordering::Relaxed);
@@ -1924,6 +1969,11 @@ fn drain_worker(ui: &mut Ui) {
                     set_status(ui, &shown);
                     ui.talk_overlay = false;
                     ui.talk_until = None;
+                    if ui.released.is_none() {
+                        // The brain moved on to a task state (or reset): the
+                        // recording is no longer waiting for its transcript.
+                        ui.awaiting_transcript = false;
+                    }
                     // Companion states from the brain's labels (the README strip).
                     match shown.as_str() {
                         "Thinking" => set_companion(ui, "Thinking", "Thinking".into(), None),
@@ -1936,6 +1986,9 @@ fn drain_worker(ui: &mut Ui) {
             }
             ToUi::Line(l) if !l.is_empty() => end_line(ui, &l, true),
             ToUi::Say(text) => {
+                if ui.released.is_none() {
+                    ui.awaiting_transcript = false;
+                }
                 history(ui, &text);
                 if ui.settings.speak {
                     let _ = ui.voice.send(Some(text));
@@ -1949,6 +2002,11 @@ fn drain_worker(ui: &mut Ui) {
                 reply,
                 cmd_id,
             } => {
+                // A new confirmation supersedes any waiting one: fail the old
+                // row before adding the new waiting step.
+                if ui.card.steps.iter().any(|s| s.status == app::StepStatus::Waiting) {
+                    ui.card.apply_confirm_result(false);
+                }
                 ui.card
                     .apply_waiting(cmd_id.as_deref(), &summary, until, Instant::now());
                 card_changed(ui);
@@ -1958,6 +2016,9 @@ fn drain_worker(ui: &mut Ui) {
                 let done = t.state == "done";
                 let stopped = t.state == "stopped";
                 let title = t.title.clone();
+                if ui.released.is_none() {
+                    ui.awaiting_transcript = false;
+                }
                 ui.card.apply_task(&t, Instant::now());
                 card_changed(ui);
                 if done {
@@ -2000,15 +2061,25 @@ fn drain_worker(ui: &mut Ui) {
                     }
                     2 => "Install OpenAI Codex from the Microsoft Store, then retry.",
                     3 => "Sign in with ChatGPT in Codex, then retry.",
-                    4 => "This account does not list GPT-6.1 Terra. Your saved model is unchanged.",
+                    4 => {
+                        "This account does not list GPT-6.1 Terra or the GPT-6.3 Astra speech model. Your saved model is unchanged."
+                    }
                     _ => "ChatGPT connection failed. Check Codex and the Freefall Python installation.",
                 };
                 history(ui, message);
             }
-            ToUi::StopProcessed => ui.stopping = false,
+            ToUi::StopProcessed => {
+                ui.stopping = false;
+                ui.awaiting_transcript = false;
+            }
             ToUi::Idle => {
-                show_point(ui, None, String::new());
-                ui.card.finish_unfinished();
+                // The task is over (done, stopped, Paused/Listening, error or
+                // Stop): end the card so its timer stops and Stop hides, and
+                // clear every transient overlay.
+                ui.point = None;
+                clear_companion(ui);
+                ui.awaiting_transcript = false;
+                ui.card.stop(Instant::now());
                 card_changed(ui);
             }
             ToUi::Ink(ink) => draw_ink(ui, ink),
@@ -2031,6 +2102,7 @@ fn end_line(ui: &mut Ui, l: &str, note: bool) {
     }
     // An error or an end-of-task line also ends any "Transcribing" wait.
     set_status(ui, "Waiting for you");
+    ui.awaiting_transcript = false;
     let was_talking = ui.talk_overlay;
     ui.talk_overlay = false;
     ui.talk_until = None;
@@ -2039,6 +2111,10 @@ fn end_line(ui: &mut Ui, l: &str, note: bool) {
     } else if l.starts_with("Error:") {
         set_companion(ui, "Error", "Error".into(), Some(6.0));
     } else if l.starts_with("Stopped") || was_talking {
+        // Esc twice / Stop: silence any spoken reply too.
+        if l.starts_with("Stopped") {
+            let _ = ui.voice.send(None);
+        }
         clear_companion(ui);
     }
 }
@@ -2235,19 +2311,21 @@ fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, talk_keys: &str) {
         return;
     }
     let now = Instant::now();
-    let title = if card.title.trim().is_empty() {
-        "Working…"
-    } else {
-        card.title.trim()
-    };
-    text(dc, title, [29, 254, 226, 24], C_TEXT, fonts.heading, TXT_L);
-    let elapsed = card.elapsed_text(now);
-    text(dc, &elapsed, [256, 255, 78, 22], C_SUB, fonts.mono, TXT_R);
+    let title = card.title.trim();
+    if !title.is_empty() {
+        text(dc, title, [29, 254, 226, 24], C_TEXT, fonts.heading, TXT_L);
+        let elapsed = card.elapsed_text(now);
+        text(dc, &elapsed, [256, 255, 78, 22], C_SUB, fonts.mono, TXT_R);
+    }
 
-    // The card holds five rows at 29.3 px: when a task has more steps, the
-    // newest five stay visible (the running one is always last).
-    let shown = &card.steps[card.steps.len().saturating_sub(5)..];
-    let row_y = |i: usize| 304.0 + i as f32 * 29.3;
+    // The card holds five rows at 29.3 px, or four rows at 28 px when notes
+    // (replies, errors) need a strip under them. When a task has more steps,
+    // the newest rows stay visible (the running one is always last).
+    let has_notes = !card.notes.is_empty();
+    let max_rows = if has_notes { 4 } else { 5 };
+    let row_step = if has_notes { 28.0 } else { 29.3 };
+    let shown = &card.steps[card.steps.len().saturating_sub(max_rows)..];
+    let row_y = |i: usize| 304.0 + i as f32 * row_step;
     if shown.len() > 1 {
         // SAFETY: antialiased connector in our own memory DC.
         unsafe {
@@ -2327,14 +2405,14 @@ fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, talk_keys: &str) {
     }
 
     // Notes (replies, errors) fill the space under the steps; a chat task with
-    // no steps gets the whole card body.
-    if !card.notes.is_empty() {
+    // no steps (or a note-only card) gets the whole card body.
+    if has_notes {
         let top = if shown.is_empty() {
             286
         } else {
-            row_y(shown.len()).round() as i32 - 10
+            row_y(shown.len()).round() as i32 - 12
         };
-        let bottom = CARD_R[1] + CARD_R[3] - 12;
+        let bottom = CARD_R[1] + CARD_R[3] - 10;
         if top < bottom - 12 {
             let notes = card.notes.join("\n");
             text_wrap(dc, &notes, [29, top, 382, bottom - top], C_SUB, fonts.small);
@@ -3633,6 +3711,7 @@ fn run_inner() -> Result<(), String> {
             recording_id: 0,
             released: None,
             talk_until: None,
+            awaiting_transcript: false,
             front: None,
             voice: voice_tx,
             post: poster,

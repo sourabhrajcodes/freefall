@@ -100,9 +100,23 @@ def _key_vendor(spec: str) -> str | None:
     }.get(vendor, vendor)
 
 
-def _vendor_has_key(cfg: Config, spec: str) -> bool:
+_DEVICE = "this Mac" if sys.platform == "darwin" else "this PC"
+_VOICE_README = "Voice that stays on your Mac" if sys.platform == "darwin" else "Voice that stays on your PC"
+
+
+def _voice_env(vendor: str) -> str:
+    return "FREEFALL_VOICE_" + vendor.upper().replace("-", "_") + "_API_KEY"
+
+
+def _vendor_has_key(cfg: Config, spec: str, *, voice: bool = False) -> bool:
     key_vendor = _key_vendor(spec)
-    return key_vendor is None or cfg.api_key(key_vendor) is not None
+    if key_vendor is None:
+        return True
+    if voice:
+        vendor, _ = split_spec(spec)
+        if os.environ.get(_voice_env(vendor)):
+            return True
+    return cfg.api_key(key_vendor) is not None
 
 
 # ---------------------------------------------------------------------- doctor
@@ -468,7 +482,7 @@ def doctor_fixes(
         fixes.append(
             f"Freefall.app uses {app_name}, which needs {app_account}, but none is saved in the app, so "
             f"every request in the app fails. Paste the key in Freefall > Settings > Models, or pick "
-            "Local there to use Ollama on this Mac with no key."
+            f"Local there to use Ollama on {_DEVICE} with no key."
         )
     return fixes
 
@@ -515,7 +529,7 @@ LOCAL_STT_START = (
 )
 
 
-def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
+def voice_check(cfg: Config, probe=None, find=None, status=None) -> tuple[str, str | None]:
     """(status line, fix or None) for speech-to-text. Sends no audio."""
     from .audio import local_speech
     from .audio.stt import LOCAL_VENDOR, language_name, probe_local
@@ -538,32 +552,44 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
         return f"{cfg.stt}, audio stays on this device: {status}{lang}", issue
     if vendor != LOCAL_VENDOR:
         if cfg.stt == "chatgpt:gpt-6.3-astra":  # signed-in Codex audio input, no API key
-            return f"{cfg.stt}, audio is sent through your ChatGPT sign-in (Codex CLI, no API key needed){lang}", None
+            from .providers import chatgpt
+
+            prefix = f"{cfg.stt}, audio is sent through your ChatGPT sign-in (Codex CLI, no API key needed){lang}"
+            codex = (find or chatgpt.find_codex)(cfg)
+            if not codex:
+                return f"{prefix}: not ready", chatgpt.INSTALL_HINT
+            state = (status or chatgpt.login_status)(codex)
+            if state != "chatgpt":
+                words = {
+                    "api-key": "signed in with an API key (not a ChatGPT plan)",
+                    "signed-out": "not signed in",
+                }.get(state, "sign-in state unknown")
+                return f"{prefix}: not ready", f"Codex CLI is {words}. {chatgpt.SIGN_IN_HINT}"
+            return prefix, None
         where = "sent to " + (cfg.base_url(vendor) or vendor)
         key = _key_vendor(cfg.stt)
-        voice_env = "FREEFALL_VOICE_" + vendor.upper().replace("-", "_") + "_API_KEY"
-        missing = key is not None and not os.environ.get(voice_env) and cfg.api_key(vendor) is None
+        missing = key is not None and not _vendor_has_key(cfg, cfg.stt, voice=True)
         line = f"{cfg.stt}, audio is {where}{lang}" + (" (key missing)" if missing else "")
         fix = None
         if missing:
             fix = (
                 f"Voice uses {cfg.stt}, which needs {KEY_ENV_FOR.get(key, 'a ' + key + ' key')}. Set it, or keep "
-                "the voice on this Mac with a local Whisper server: --stt whisper-local (README: Voice that stays on your Mac)."
+                f"the voice on {_DEVICE} with a local Whisper server: --stt whisper-local (README: {_VOICE_README})."
             )
         return line, fix
     base = cfg.base_url_unchecked(LOCAL_VENDOR)
     status = asyncio.run((probe or probe_local)(base))
-    line = f"{cfg.stt}, audio stays on this Mac: {status}{lang}"
+    line = f"{cfg.stt}, audio stays on {_DEVICE}: {status}{lang}"
     if status.startswith("answers"):
         return line, None
     if status.startswith("REFUSED"):
         return line, (
-            f"The local speech-to-text URL is not on this Mac ({base}). Set "
+            f"The local speech-to-text URL is not on {_DEVICE} ({base}). Set "
             "FREEFALL_WHISPER_LOCAL_BASE_URL=http://127.0.0.1:8178/v1."
         )
     return line, (
-        f"Voice is set to stay on this Mac, but no local Whisper server answers at {base}. "
-        f"Start one (README: Voice that stays on your Mac): {LOCAL_STT_START}"
+        f"Voice is set to stay on {_DEVICE}, but no local Whisper server answers at {base}. "
+        f"Start one (README: {_VOICE_README}): {LOCAL_STT_START}"
     )
 
 
@@ -679,7 +705,7 @@ def cmd_doctor(args) -> int:
     print(f"Voice (speech-to-text): {voice_line}")
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print(f"ChatGPT plan: {plan_line}")
-    print("Agent CLIs signed in on this Mac (their own status command only):")
+    print(f"Agent CLIs signed in on {_DEVICE} (their own status command only):")
     for line in agent_accounts_check():
         print(f"  {line}")
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
@@ -1299,7 +1325,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument(
         "--stt",
         help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe, deepseek:asr, or parakeet:v3 or "
-        "whisper-local to keep the audio on this Mac (setup: the README section Voice that stays on your Mac)",
+        f"whisper-local to keep the audio on {_DEVICE} (setup: the README section {_VOICE_README})",
     )
     r.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     mode = r.add_mutually_exclusive_group()
@@ -1513,7 +1539,7 @@ def serve_notes(cfg: Config) -> list[str]:
         cfg.decider = "local"
     if (
         os.environ.get("FREEFALL_EXPLICIT_SPEECH") == "1"
-        and not _vendor_has_key(cfg, cfg.stt)
+        and not _vendor_has_key(cfg, cfg.stt, voice=True)
         and _key_vendor(cfg.provider) == "deepseek"
         and _vendor_has_key(cfg, cfg.provider)
     ):
@@ -1523,7 +1549,7 @@ def serve_notes(cfg: Config) -> list[str]:
         )
     if (
         os.environ.get("FREEFALL_EXPLICIT_SPEECH") != "1"
-        and not _vendor_has_key(cfg, cfg.stt)
+        and not _vendor_has_key(cfg, cfg.stt, voice=True)
         and _key_vendor(cfg.provider) == "deepseek"
         and _vendor_has_key(cfg, cfg.provider)
     ):
@@ -1557,7 +1583,7 @@ def serve_notes(cfg: Config) -> list[str]:
         try:
             notes.append(
                 f"speech-to-text {cfg.stt} at {loopback_url(cfg.base_url_unchecked(LOCAL_VENDOR))}: "
-                "audio stays on this Mac"
+                f"audio stays on {_DEVICE}"
             )
         except LocalURLError as exc:
             notes.append(f"speech-to-text {cfg.stt} is refused: {exc}")
