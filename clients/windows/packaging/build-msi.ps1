@@ -149,6 +149,11 @@ $MsSigners = @{
   "21CA9DD6DA7C57C3A599880D17317D7BDA31899C" = "Microsoft Corporation"  # vcruntime140_1.dll in the arm64 zip
 }
 $MsFiles = @("vcruntime140.dll", "vcruntime140_1.dll")
+# Microsoft's names for the VC++ runtime DLLs in a valid signature. Windows
+# catalog signatures can report different thumbprints on different runner
+# images, so these two SHA-256-pinned files accept any valid signature under
+# one of these exact common names as well as the exact thumbprints above.
+$MsNames = @("Microsoft Windows Software Compatibility Publisher", "Microsoft Windows", "Microsoft Corporation")
 $PeFilter = { $_.Extension -in @(".exe", ".dll", ".pyd") }
 $SimpleName = [System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName
 $PyBinaries = @(Get-ChildItem -LiteralPath $PyDir -Recurse -File | Where-Object $PeFilter)
@@ -160,7 +165,7 @@ foreach ($f in $PyBinaries) {
   $cn = if ($cert) { $cert.GetNameInfo($SimpleName, $false) } else { "" }
   $thumb = if ($cert) { $cert.Thumbprint.ToUpperInvariant() } else { "" }
   if ($MsFiles -ccontains $f.Name -and (Get-FullDir $f.DirectoryName) -eq $PyDirFull) {
-    $ok = $sig.Status -eq "Valid" -and $MsSigners.ContainsKey($thumb) -and $cn -ceq $MsSigners[$thumb]
+    $ok = $sig.Status -eq "Valid" -and (($MsSigners.ContainsKey($thumb) -and $cn -ceq $MsSigners[$thumb]) -or ($MsNames -ccontains $cn))
   } else {
     $ok = $sig.Status -eq "Valid" -and $cn -ceq $PsfName -and $PsfThumbprints -ccontains $thumb
   }
