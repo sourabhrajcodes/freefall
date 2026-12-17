@@ -51,12 +51,21 @@ menu-bar popover:
   `FREEFALL_UI_SCALE` overrides the factor for UI previews).
 - **Ask field and Now card.** Type a request and press Enter or click the
   orange **Send ↵** button that replaces the key cap while there is text. The
-  **Now** task card shows the task's steps, timings and notes; Stop ends the
-  task, and a second ask waits for Stop. A reply or successful `done` summary
-  adds **Copy / Insert / Dismiss** links at the bottom of the card (`Insert`
-  types the answer through the brain's safety gate and needs the session used
-  by the last task). Session messages are logged inside the card; there is no
-  separate history window yet.
+  **Now** row always shows the running state (`Running` / `Stopping…`) on the
+  left and the saved task model with a readiness dot on the right (for example
+  `OpenCode Go · deepseek-v4.1-flash`, green when the key/sign-in is ready);
+  the empty card repeats the model and readiness line, and clicking that block
+  opens Settings. The model shown is always the saved one that the brain
+  actually runs. The **Stop** pill is permanently visible in the card's title
+  row: muted while idle, red while a task runs or Stop is being processed.
+  Stop is acknowledged at once in the window (`Stopping…`) and cancels
+  recording, pending disclosures/confirmations, brain startup, the session
+  (closing the socket and releasing held input) and queued actions without
+  waiting for an API reply. A second ask waits for Stop. A reply or successful
+  `done` summary adds **Copy / Insert / Dismiss** links at the bottom of the
+  card (`Insert` types the answer through the brain's safety gate and needs the
+  session used by the last task). Session messages are logged inside the card;
+  there is no separate history window yet.
 - **Mode.** Dry-run, Background, Drive and Guide as a four-cell segmented
   control; Drive is dimmed and inert until "Allow Drive mode" is checked,
   saved and confirmed once. Confirmations apply in every mode.
@@ -72,29 +81,73 @@ menu-bar popover:
   act on. Hidden when the task ends.
 - **Push to talk.** Hold Ctrl+Space to talk (fallbacks when another program
   owns it: Ctrl+Shift+Space, then Ctrl+Alt+Space; the key cap shows the one
-  registered). The default microphone is recorded locally as PCM16 at 24 kHz
-  while the keys are held and sent when released; the brain transcribes it
-  (local `parakeet:v3`/`whisper:small`, or the selected Speech model).
-  `FREEFALL_VOICE_<VENDOR>_API_KEY` overrides a vendor key for speech only.
-- **Model, speech and key.** The gear opens settings: Model, API key,
-  Speech, Connect ChatGPT, Allow Drive mode, Speak replies, Private mode,
-  Save. **Connect ChatGPT** checks the Microsoft Store Codex app sign-in and
-  fills in `chatgpt:gpt-6.1-terra` (no API key). `Speech = Auto` uses
-  `chatgpt:gpt-6.3-astra` for `chatgpt:` models and `parakeet:v3`
-  otherwise. Settings live in `%APPDATA%\Freefall\app.txt`; the key goes to
-  Windows Credential Manager as `Freefall:<ENV NAME>` and is handed only to
-  the brain this app starts, as its environment (never written to a file or
-  sent anywhere).
+  registered). The default microphone (or holding the mic icon) is recorded
+  locally as PCM16 at 24 kHz while held and sent on release; the status shows
+  `Listening…` → `Transcribing` → `Thinking`/`Working`, and the brain
+  transcribes it (local `parakeet:v3`/`whisper:small`, or the selected Speech
+  model). `FREEFALL_VOICE_<VENDOR>_API_KEY` overrides a vendor key for speech
+  only. A failed capture shows `Mic error` for a few seconds plus an
+  actionable note and resets instead of leaving a stale status; Stop during
+  recording discards it and late audio is ignored. If disclosure is still
+  pending, the release keeps the recording and shows the in-window consent
+  panel; **Allow** sends it, **Cancel** discards it.
+- **Model, speech and key.** The gear opens settings: Task model, Task API
+  key, Speech to text, Voice API key, Private mode, Allow Drive mode, Speak
+  replies, **Test** (one beside each key row), **Connect ChatGPT** and Save.
+  Opening the sheet reloads every field from the saved settings, so an
+  abandoned draft never diverges from what the brain runs; Save writes the
+  normalized model back, shows `Saved ✓`, and refuses while a task is running
+  or a prompt is open. **Test** beside Task API key makes a tiny live request
+  with the draft model/key (`Task test passed…`); **Test** beside Voice API
+  key checks the local speech runtime/weights or the speech key and provider
+  configuration without sending audio. **Connect ChatGPT** first checks
+  readiness; when Codex is signed out it runs the official interactive
+  `codex login` in its own console (the background startup check is always
+  noninteractive and never opens a login). Button labels reflect the state
+  (`Connect ChatGPT`, `Checking…`, `Connecting…`, `ChatGPT connected`,
+  `Sign in ChatGPT`, `Install Codex`, `Model not listed`, `Sign-in failed`,
+  `Sign-in timed out`, `Python missing`, `Retry ChatGPT`), and the message
+  names the next step. Connecting never silently switches provider: it fills
+  `chatgpt:gpt-6.1-terra` only when the Task model field is empty or still
+  `fake:demo`, and leaves another model and its typed key untouched. It
+  never requires GPT-6.3 Astra when local or another-API speech is selected.
+  `Speech = Auto` uses `chatgpt:gpt-6.3-astra` for `chatgpt:` models and
+  `parakeet:v3` otherwise. Settings live in `%APPDATA%\Freefall\app.txt`; task
+  and voice keys go to Windows Credential Manager as `Freefall:<ENV NAME>`
+  (for example `Freefall:OPENAI_COMPATIBLE_API_KEY` and
+  `Freefall:FREEFALL_VOICE_OPENAI_API_KEY`) and are handed only to the brain
+  this app starts, as its environment (never written to a file or sent
+  anywhere).
+- **OpenCode Go with DeepSeek V4.1 Flash.** Set the user config
+  `~/.config/freefall/config.toml` to
+  `[base_urls]` → `openai-compatible = "https://opencode.ai/inference/go/openai/v1"`,
+  set Task model to `openai-compatible:deepseek-v4.1-flash` (the API model id;
+  `1214` is only the name OpenCode shows in its model picker and is not part
+  of the id), paste the OpenCode Go key in Task API key and Save, and choose
+  local speech (`parakeet:v3`) or `Auto` with `deepseek-v4.1-flash` in
+  Speech. The Now row then reads `OpenCode Go · deepseek-v4.1-flash`. A plain
+  `deepseek:…` model talks to api.deepseek.com, which rejects an OpenCode
+  key; the app adds a key hint on 401/authentication errors.
 - **The brain.** When nothing answers on `127.0.0.1:8765`, the app starts the
   installed brain (`brain\python\python.exe -I -B -m freefall.cli serve`, next
-  to `bin\`), or, from a source checkout, the Python in `FREEFALL_PYTHON`.
-  A brain already listening on `127.0.0.1:8765` is reused; Quit stops only a
-  brain the app started.
-- **Disclosure.** Before the first frame or recording goes to a provider, the
-  app says what is sent and to whom, and asks once per provider and speech
-  model (saved as `disclosed_to`). For push to talk the dialog is shown after
-  you release the keys, so it never interrupts holding them. Configurable
-  OpenAI-compatible servers ask once per session.
+  to `bin\`), or, from a source checkout, `FREEFALL_PYTHON` if set, else the
+  checkout's `.venv\Scripts\python.exe` or a sibling `freefall` checkout's
+  `.venv`. For a source checkout it runs the Python module with `PYTHONPATH`
+  pointing at that checkout's `src` (and that folder as working directory), so
+  launching `freefall-app.exe` directly without `Start-Freefall.cmd` or with an
+  older editable install still uses this checkout's brain and probes. A brain
+  already listening on `127.0.0.1:8765` is reused; Quit stops only a brain the
+  app started. If no Python is found the readiness line says so and the task
+  note names `Start-Freefall.cmd`, the MSI or `FREEFALL_PYTHON`.
+- **Disclosure (in-window consent).** Before the first frame or recording goes
+  to a provider, the card shows the full disclosure and **Allow / Cancel**
+  buttons in a non-modal in-window panel; it never uses a modal message box,
+  so the window, tray and Stop stay responsive and the prompt cannot be hidden
+  while still blocking input. It is asked once per provider and speech model
+  (saved as `disclosed_to`). For push to talk the panel appears after you
+  release the keys, so it never interrupts holding them. Allow Drive mode asks
+  in the same panel. Configurable OpenAI-compatible servers ask once per
+  session. Stop cancels a pending prompt.
 - **MSI builds (x64 and ARM64).** `clients\windows\packaging\build-msi.ps1` builds
   `Freefall-<version>-<arch>.msi` on a matching Windows host (`-Arch auto`
   defaults to the host architecture; x64 and arm64 are supported). Each
@@ -160,12 +213,15 @@ antialiased primitives and per-pixel-alpha `Surface` for the glass pill and
 companion), `clients/core/src/windows_launch.rs` (`open` via
 `ShellExecuteW`, then a cached Start-menu `Get-StartApps` lookup feeding
 `IApplicationActivationManager` for Store apps) and
-`src/freefall/windows_chatgpt.py` (the Connect ChatGPT readiness probe).
+`src/freefall/windows_chatgpt.py` (the Connect ChatGPT readiness probe; `--login`
+for explicit sign-in, `--no-speech` when local speech is selected),
+`src/freefall/windows_test.py` (the Test buttons' probe) and the pure helpers in
+`clients/windows/src/app.rs` that find this checkout's Python/`src`.
 The upstream `local-stt` extra pins `onnxruntime==1.23.2`, which has no
 Windows ARM64 wheel; install `onnx-asr==0.13.0` and `onnxruntime==1.32.0`
-exactly as above for `parakeet:v3` / `whisper:small`. The MSI is an unsigned
-x64-only preview built by CI (this fork has no releases yet); there is no
-ARM64 CI job yet (`windows-latest` is x64).
+exactly as above for `parakeet:v3` / `whisper:small`. Both MSIs are unsigned
+previews built by CI (this fork has no releases yet): `msi` builds x64 on
+`windows-latest` and `msi-arm64` builds ARM64 natively on `windows-11-arm`.
 
 ## What each part does
 
@@ -333,9 +389,11 @@ and `freefall-windows` both work by name in a new terminal (public #1105).
   and the build fails if any staged file still names the checkout, the stage
   folder or the cargo home.
 
-It builds a file; it does not sign, upload or publish. The `msi` CI job runs it
-on every pull request, with Python 3.13 as the host. It builds the x64 MSI only
-and refuses to run on an ARM64 machine (use the ARM64 source build above).
+It builds a file; it does not sign, upload or publish. The `msi` CI job builds
+the x64 MSI on `windows-latest` and the `msi-arm64` CI job builds the ARM64 MSI
+on `windows-11-arm`, both on every pull request, with Python 3.13 as the host.
+`-Arch auto` picks the host architecture; `-Arch x64` or `-Arch arm64` forces
+one, and on a non-Windows host the script fails its Windows-only guard early.
 
 Local MSI build needs PowerShell 7 (`pwsh`), the .NET SDK (for
 `dotnet tool install ... wix`), a host Python 3.13 of the same minor version as

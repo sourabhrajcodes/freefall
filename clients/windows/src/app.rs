@@ -32,6 +32,13 @@ pub struct TaskUpdate {
     pub title: String,
 }
 
+/// Which provider the settings sheet's Test button is checking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestKind {
+    Task,
+    Voice,
+}
+
 /// Worker thread -> window.
 #[derive(Debug)]
 pub enum ToUi {
@@ -62,9 +69,21 @@ pub enum ToUi {
     Idle,
     /// The Stop request was processed.
     StopProcessed,
+    /// A brain session is connected (true) or was closed (false).
+    Connected(bool),
     /// ChatGPT readiness: 0 ready, 2 no Codex, 3 not signed in, 4 model
-    /// missing, any other value a failure.
-    ChatGptReady(i32),
+    /// missing, 5 sign-in failed, 6 sign-in timed out, 7 Python missing,
+    /// 8 probe did not start, any other value a check failure. `explicit`
+    /// is true for the Connect ChatGPT button (allowed to run `codex login`).
+    ChatGptReady { code: i32, explicit: bool },
+    /// A Test button finished: which provider, its spec, exit code and one
+    /// short sanitized message.
+    Tested {
+        kind: TestKind,
+        spec: String,
+        code: i32,
+        message: String,
+    },
     /// A recording finished: its id and the PCM16 24 kHz mono audio, or an error.
     Recorded(u64, Result<Vec<u8>, String>),
     /// Guide mode ink to draw (global physical pixels), or `Ink::Clear`.
@@ -352,6 +371,107 @@ pub fn valid_speech(spec: &str) -> bool {
 
 pub fn speech_key(spec: &str) -> Option<String> {
     key_env(spec).map(|env| format!("FREEFALL_VOICE_{env}"))
+}
+
+/// The speech model that will actually run for `speech` with task `model`
+/// (mirrors [`Settings::speech_model`] for draft fields in the window).
+pub fn effective_speech(model: &str, speech: &str) -> String {
+    if speech != AUTO_SPEECH {
+        return speech.to_string();
+    }
+    let vendor = model.split(':').next().unwrap_or_default();
+    if matches!(vendor, "chatgpt" | "codex") {
+        CHATGPT_SPEECH.to_string()
+    } else {
+        "parakeet:v3".to_string()
+    }
+}
+
+/// Whether ChatGPT speech (gpt-6.3-astra) is needed for this task model and
+/// speech choice. Local or other-API speech must not require Astra.
+pub fn needs_chatgpt_speech(model: &str, speech: &str) -> bool {
+    effective_speech(model, speech) == CHATGPT_SPEECH
+}
+
+/// The task vendors the Python brain knows (`providers.VENDORS`).
+const MODEL_VENDORS: &[&str] = &[
+    "openai",
+    "openai-responses",
+    "openai-realtime",
+    "realtime",
+    "anthropic",
+    "claude",
+    "gemini",
+    "google",
+    "gemini-live",
+    "gemini-computer-use",
+    "openrouter",
+    "deepseek",
+    "vercel",
+    "openai-compatible",
+    "ollama",
+    "lmstudio",
+    "vllm",
+    "chatgpt",
+    "codex",
+    "fake",
+];
+
+/// A task model spec in `vendor:model` form the brain can load. An empty
+/// model is allowed only for the scripted demo, chatgpt and codex (its default).
+pub fn valid_model(spec: &str) -> bool {
+    let spec = spec.trim();
+    let Some((vendor, model)) = spec.split_once(':') else {
+        return false;
+    };
+    if !MODEL_VENDORS.contains(&vendor) || model.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if model.is_empty() {
+        matches!(vendor, "fake" | "chatgpt" | "codex")
+    } else {
+        true
+    }
+}
+
+/// How the window names the OpenCode/self-hosted endpoint at `base_url`.
+pub fn compat_server_label(base_url: &str) -> &'static str {
+    let lower = base_url.trim().to_ascii_lowercase();
+    if lower.contains("opencode.ai") {
+        if lower.contains("/go/") {
+            "OpenCode Go"
+        } else {
+            "OpenCode"
+        }
+    } else if lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("[::1]") {
+        "Local server"
+    } else {
+        "Custom API"
+    }
+}
+
+/// A compact "Provider · model" label for the Now row and the empty card.
+pub fn model_label(model: &str, compat_label: &str) -> String {
+    let (vendor, rest) = model.split_once(':').unwrap_or((model, ""));
+    let rest = rest.trim();
+    let (name, shown) = match vendor {
+        "chatgpt" | "codex" => ("ChatGPT", if rest.is_empty() { "default" } else { rest }),
+        "openai" | "openai-realtime" | "openai-responses" => ("OpenAI", rest),
+        "anthropic" | "claude" => ("Anthropic", rest),
+        "gemini" | "google" | "gemini-live" | "gemini-computer-use" => ("Google", rest),
+        "openrouter" => ("OpenRouter", rest),
+        "deepseek" => ("DeepSeek", rest),
+        "vercel" => ("Vercel", rest),
+        "openai-compatible" => (compat_label, rest),
+        "ollama" | "lmstudio" | "vllm" => ("On this computer", rest),
+        "fake" => return "Demo · offline".into(),
+        other => (other, rest),
+    };
+    if shown.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} · {shown}")
+    }
 }
 
 /// What the window shows for a brain event, if anything.
@@ -898,16 +1018,64 @@ pub fn brain_launch(
     Some((python, serve(flags)))
 }
 
+/// The source checkout this executable lives in, if any: the nearest ancestor
+/// folder holding `src/freefall/__init__.py`. Used to put exactly this checkout
+/// on PYTHONPATH, even when Freefall was launched without Start-Freefall.cmd
+/// and the venv has an older editable install.
+pub fn source_root(exe: &Path, exists: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let mut dir = exe.parent();
+    while let Some(d) = dir {
+        if d.as_os_str().is_empty() {
+            break;
+        }
+        if exists(&d.join("src").join("freefall").join("__init__.py")) {
+            return Some(d.to_path_buf());
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// The Python of a source checkout around `exe`: its own `.venv`/`venv`, or
+/// the sibling `freefall` checkout's `.venv` (the worktree layout used on the
+/// Windows development machine).
+fn checkout_python(exe: &Path, exists: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let mut dir = exe.parent();
+    while let Some(d) = dir {
+        if d.as_os_str().is_empty() {
+            break;
+        }
+        for candidate in [
+            d.join(".venv").join("Scripts").join("python.exe"),
+            d.join("venv").join("Scripts").join("python.exe"),
+        ] {
+            if exists(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if let Some(parent) = d.parent() {
+            let sibling = parent.join("freefall");
+            let candidate = sibling.join(".venv").join("Scripts").join("python.exe");
+            if exists(&sibling.join("src").join("freefall").join("__init__.py")) && exists(&candidate) {
+                return Some(candidate);
+            }
+        }
+        dir = d.parent();
+    }
+    None
+}
+
 /// The Python interpreter for auxiliary brain modules (ChatGPT readiness,
-/// Voice checks): same discovery as [`brain_launch`]. The bool is true when it
-/// is the installed, isolated copy (run it with `-I`).
+/// Voice checks): installed copy, then FREEFALL_PYTHON, then the source
+/// checkout around the executable. The bool is true when it is the installed,
+/// isolated copy (run it with `-I`).
 pub fn brain_python(
     exe: &Path,
     env: &dyn Fn(&str) -> Option<String>,
     exists: &dyn Fn(&Path) -> bool,
 ) -> Option<(PathBuf, bool)> {
     // A short path without a grandparent (e.g. `freefall-app.exe`) still falls
-    // back to FREEFALL_PYTHON instead of giving up.
+    // back to FREEFALL_PYTHON / the checkout instead of giving up.
     let installed = exe
         .parent()
         .and_then(Path::parent)
@@ -917,8 +1085,13 @@ pub fn brain_python(
     {
         return Some((installed, true));
     }
-    let python = PathBuf::from(env("FREEFALL_PYTHON").filter(|p| !p.trim().is_empty())?);
-    exists(&python).then_some((python, false))
+    if let Some(python) = env("FREEFALL_PYTHON").filter(|p| !p.trim().is_empty()) {
+        let path = PathBuf::from(python);
+        if exists(&path) {
+            return Some((path, false));
+        }
+    }
+    checkout_python(exe, exists).map(|p| (p, false))
 }
 
 /// The environment variable a model's key goes in, as the brain reads it
@@ -1234,6 +1407,65 @@ mod tests {
         // installed copy next to, but FREEFALL_PYTHON still works.
         let bare = Path::new("freefall-app.exe");
         assert_eq!(brain_python(bare, &env, &exists), Some((dev, false)));
+    }
+
+    #[test]
+    fn checkout_discovery_works_when_launched_without_the_launcher_env() {
+        let exe = Path::new("/repo/clients/target/release/freefall-app.exe");
+        let none = |_: &str| None;
+        let own = PathBuf::from("/repo/.venv/Scripts/python.exe");
+        let (py, isolated) = brain_python(exe, &none, &|p| p == own.as_path()).unwrap();
+        assert_eq!((py, isolated), (own, false));
+        let root = PathBuf::from("/repo");
+        assert_eq!(
+            source_root(exe, &|p| p == root.join("src/freefall/__init__.py").as_path()),
+            Some(root)
+        );
+
+        // A worktree sibling `freefall` checkout with its own venv.
+        let worktree_exe = Path::new("/home/me/freefall-pr930/clients/target/release/freefall-app.exe");
+        let sibling = PathBuf::from("/home/me/freefall");
+        let sibling_venv = sibling.join(".venv/Scripts/python.exe");
+        let sibling_init = sibling.join("src/freefall/__init__.py");
+        let exists = |p: &Path| p == sibling_venv.as_path() || p == sibling_init.as_path();
+        let (py, isolated) = brain_python(worktree_exe, &none, &exists).unwrap();
+        assert_eq!((py, isolated), (sibling_venv.clone(), false));
+        assert_eq!(
+            source_root(worktree_exe, &exists),
+            None,
+            "worktree has no src of its own"
+        );
+    }
+
+    #[test]
+    fn model_labels_and_validation_are_explicit() {
+        assert_eq!(
+            model_label("openai-compatible:deepseek-v4.1-flash", "OpenCode Go"),
+            "OpenCode Go · deepseek-v4.1-flash"
+        );
+        assert_eq!(model_label("chatgpt:gpt-6.1-terra", "x"), "ChatGPT · gpt-6.1-terra");
+        assert_eq!(model_label("fake:demo", "x"), "Demo · offline");
+        assert_eq!(
+            compat_server_label("https://opencode.ai/inference/go/openai/v1"),
+            "OpenCode Go"
+        );
+        assert_eq!(compat_server_label("https://opencode.ai/zen/v1"), "OpenCode");
+        assert_eq!(compat_server_label("http://127.0.0.1:8000/v1"), "Local server");
+        assert!(valid_model("openai-compatible:deepseek-v4.1-flash"));
+        assert!(valid_model("chatgpt:gpt-6.1-terra"));
+        assert!(valid_model("fake:demo"));
+        assert!(!valid_model("deepseek"));
+        assert!(!valid_model("made-up:model"));
+        assert!(!valid_model("openai:bad model"));
+        assert!(!valid_model("deepseek:"));
+        assert!(!needs_chatgpt_speech(
+            "openai-compatible:deepseek-v4.1-flash",
+            AUTO_SPEECH
+        ));
+        assert!(!needs_chatgpt_speech("chatgpt:gpt-6.1-terra", "parakeet:v3"));
+        assert!(needs_chatgpt_speech("chatgpt:gpt-6.1-terra", AUTO_SPEECH));
+        assert!(needs_chatgpt_speech("openai:gpt-6", CHATGPT_SPEECH));
+        assert_eq!(effective_speech("openai:gpt-6", AUTO_SPEECH), "parakeet:v3");
     }
 
     fn clock(cmd_id: &str) -> ClockReport {

@@ -126,7 +126,61 @@ def test_check_login_true_runs_login_for_any_non_chatgpt_status(monkeypatch, clo
     page = {"data": [{"model": "gpt-6.1-terra"}, {"model": "gpt-6.3-astra"}], "nextCursor": None}
     install_provider(monkeypatch, FakeProvider([page]))
     assert asyncio.run(windows_chatgpt.check(login=True)) == 0
-    assert runs and runs[0][0] == ["C:/Codex/codex.exe", "login"]
+    assert runs and runs[0][0][-2:] == ["C:/Codex/codex.exe", "login"]
+    assert "start" in runs[0][0] and "/wait" in runs[0][0]
+
+
+def test_check_already_signed_in_does_not_run_login(monkeypatch, close_calls):
+    install(monkeypatch, status="chatgpt")
+
+    def no_run(*args, **kwargs):
+        raise AssertionError("signed-in accounts must not be sent through codex login")
+
+    monkeypatch.setattr(windows_chatgpt.subprocess, "run", no_run)
+    page = {"data": [{"model": "gpt-6.1-terra"}, {"model": "gpt-6.3-astra"}], "nextCursor": None}
+    install_provider(monkeypatch, FakeProvider([page]))
+    assert asyncio.run(windows_chatgpt.check(login=True)) == 0
+
+
+def test_check_login_failure_returns_5_and_timeout_returns_6(monkeypatch):
+    install(monkeypatch, status="signed-out")
+    monkeypatch.setattr(chatgpt, "child_env", lambda exe: {"PATH": ""})
+    monkeypatch.setattr(chatgpt, "ChatGPTProvider", lambda *a, **k: pytest.fail("provider used after failed login"))
+
+    monkeypatch.setattr(windows_chatgpt.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1))
+    assert asyncio.run(windows_chatgpt.check(login=True)) == 5
+
+    def timed_out(*a, **k):
+        raise windows_chatgpt.subprocess.TimeoutExpired("codex login", 300)
+
+    monkeypatch.setattr(windows_chatgpt.subprocess, "run", timed_out)
+    assert asyncio.run(windows_chatgpt.check(login=True)) == 6
+
+
+def test_check_login_that_stays_signed_out_returns_5(monkeypatch):
+    install(monkeypatch, status="signed-out")
+    monkeypatch.setattr(chatgpt, "child_env", lambda exe: {"PATH": ""})
+    monkeypatch.setattr(windows_chatgpt.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(chatgpt, "ChatGPTProvider", lambda *a, **k: pytest.fail("provider used when still signed out"))
+    assert asyncio.run(windows_chatgpt.check(login=True)) == 5
+
+
+def test_check_without_speech_does_not_require_astra(monkeypatch, close_calls):
+    install(monkeypatch)
+    page = {"data": [{"model": "gpt-6.1-terra"}], "nextCursor": None}
+    install_provider(monkeypatch, FakeProvider([page]))
+    assert asyncio.run(windows_chatgpt.check(login=False, require_speech=False)) == 0
+
+    page = {"data": [{"model": "gpt-6.3-astra"}], "nextCursor": None}
+    install_provider(monkeypatch, FakeProvider([page]))
+    assert asyncio.run(windows_chatgpt.check(login=False, require_speech=False)) == 4
+
+
+def test_cli_flags_default_noninteractive_and_opt_in_login():
+    plain = windows_chatgpt._parse_args([])
+    assert (plain.login, plain.no_speech) == (False, False)
+    explicit = windows_chatgpt._parse_args(["--login", "--no-speech"])
+    assert (explicit.login, explicit.no_speech) == (True, True)
 
 
 def test_check_timeout_during_warm_returns_1(monkeypatch, close_calls):

@@ -93,6 +93,8 @@ const ID_SPEECH_KEY: i32 = 135;
 const ID_CHATGPT: i32 = 133;
 const ID_GEAR: i32 = 131; // settings sheet toggle (top right)
 const ID_HINT: i32 = 132; // placeholder over the empty ask field
+const ID_TEST_TASK: i32 = 136; // settings sheet: test the task provider
+const ID_TEST_VOICE: i32 = 137; // settings sheet: test the speech provider
 
 // ------------------------------------------------------------------ the look
 // The README's light macOS popover: white surface, soft gray fields and cards,
@@ -288,6 +290,29 @@ fn hwnd_text(h: HWND) -> String {
 }
 
 /// The window thread's state (Win32 window procedures are free functions).
+/// What the window knows about the selected task provider's readiness.
+#[derive(Clone)]
+struct Readiness {
+    label: String,
+    hint: String,
+    color: COLORREF,
+}
+
+/// What an in-window consent prompt will do when allowed.
+enum ConsentAction {
+    SendTask(String),
+    SendVoice(Vec<u8>, Option<[f64; 2]>),
+    SaveDrive,
+}
+
+/// Informed consent drawn inside the popover instead of a modal MessageBox:
+/// the window stays responsive and the prompt can never be lost behind it.
+struct ConsentPrompt {
+    title: String,
+    text: String,
+    action: ConsentAction,
+}
+
 struct Ui {
     main: HWND,
     overlay: HWND,
@@ -309,6 +334,29 @@ struct Ui {
     post: Arc<dyn Fn(ToUi) + Send + Sync>,
     session_consent: Option<String>,
     checking_chatgpt: bool,
+    /// Last ChatGPT probe result (`None` before the first check).
+    chatgpt_state: Option<i32>,
+    testing_task: bool,
+    testing_voice: bool,
+    /// An in-window consent prompt (provider disclosure or Drive mode).
+    consent: Option<ConsentPrompt>,
+    /// Readiness of the saved task model (shown in the Now row and empty card).
+    ready: Readiness,
+    /// "OpenCode Go · deepseek-v4.1-flash" style label for the saved model.
+    model_summary: String,
+    /// Read from `~/.config/freefall/config.toml` for openai-compatible labels.
+    compat_label: String,
+    /// Whether a Python brain interpreter could be found at startup.
+    python_ok: bool,
+    /// Whether the worker currently holds a brain session.
+    brain_connected: bool,
+    /// Set immediately by Stop, checked inside brain startup so Stop never waits
+    /// for a slow model or a 30 s brain start.
+    stop_requested: Arc<AtomicBool>,
+    /// A transient header status (Stopped, Mic error) reverts after this.
+    status_until: Option<Instant>,
+    /// Save button shows "Saved ✓" until this instant.
+    save_flash_until: Option<Instant>,
     stopping: bool,
     pending: Option<(Sender<bool>, Instant, String)>,
     point: Option<([f64; 2], String)>,
@@ -334,7 +382,8 @@ struct Ui {
     card: app::CardModel,
     /// Whether the task card's 200 ms timer is running.
     card_ticking: bool,
-    /// Whether the task card's Stop pill is currently shown.
+    /// Whether the Stop pill was last painted in its active (red) style.
+    /// The pill itself is always visible.
     stop_shown: bool,
 }
 
@@ -392,6 +441,214 @@ fn save_settings(s: &Settings) {
     }
 }
 
+/// Label for an `openai-compatible:` endpoint from the user's config.toml,
+/// e.g. "OpenCode Go" when it points at OpenCode's Go endpoint. Falls back to
+/// a generic label when the config cannot be read; never fails startup.
+fn compat_config_label() -> String {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    let Some(home) = home else {
+        return "OpenAI-compatible".into();
+    };
+    let path = PathBuf::from(home).join(".config").join("freefall").join("config.toml");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return "OpenAI-compatible".into();
+    };
+    let mut in_base_urls = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_base_urls = line == "[base_urls]";
+            continue;
+        }
+        if in_base_urls
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "openai-compatible"
+        {
+            let url = value.trim().trim_matches('"').trim_matches('\'');
+            return app::compat_server_label(url).into();
+        }
+    }
+    "OpenAI-compatible".into()
+}
+
+/// Whether a Python brain interpreter can be found from this executable.
+fn python_available() -> bool {
+    std::env::current_exe()
+        .is_ok_and(|exe| app::brain_python(&exe, &|k| std::env::var(k).ok(), &|p| p.exists()).is_some())
+}
+
+/// A build-ready probe command for a Python module of the brain: resolves the
+/// right interpreter, and for a source checkout sets PYTHONPATH to *this*
+/// checkout and runs from its root so a stale editable install or a direct
+/// launch without Start-Freefall.cmd cannot break the probe.
+fn probe_command(module: &str, extra: &[&str]) -> Result<Command, i32> {
+    let exe = std::env::current_exe().map_err(|_| 7)?;
+    let (python, isolated) = app::brain_python(&exe, &|k| std::env::var(k).ok(), &|p| p.exists()).ok_or(7)?;
+    let mut cmd = Command::new(&python);
+    if isolated {
+        cmd.args(["-I", "-B"]);
+    } else {
+        cmd.args(["-P", "-B"]);
+    }
+    cmd.arg("-m").arg(module).args(extra);
+    if !isolated {
+        if let Some(root) = app::source_root(&exe, &|p| p.exists()) {
+            cmd.current_dir(&root);
+            cmd.env("PYTHONPATH", root.join("src"));
+            cmd.env("PYTHONSAFEPATH", "1");
+        } else if let Ok(paths) = std::env::var("PYTHONPATH") {
+            cmd.env("PYTHONPATH", paths);
+        }
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    Ok(cmd)
+}
+
+/// Exit code of a Python probe, with missing-module failures reported as 7
+/// (environment problem) instead of the probe's generic 1.
+fn classify_probe_exit(out: &std::process::Output) -> i32 {
+    let code = out.status.code().unwrap_or(1);
+    if code == 1 {
+        let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
+        if err.contains("modulenotfounderror") || err.contains("no module named") {
+            return 7;
+        }
+    }
+    code
+}
+
+/// Run a probe command and return `(code, last non-empty stdout line)`.
+fn run_probe(module: &str, extra: &[&str], envs: &[(String, String)]) -> (i32, String) {
+    let mut cmd = match probe_command(module, extra) {
+        Ok(c) => c,
+        Err(code) => return (code, String::new()),
+    };
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    match cmd.output() {
+        Ok(out) => {
+            let code = classify_probe_exit(&out);
+            let message = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(200)
+                .collect();
+            (code, message)
+        }
+        Err(_) => (8, String::new()),
+    }
+}
+
+/// What the selected task model needs, in one short label and hint.
+fn readiness_for(model: &str, state: Option<i32>, checking: bool, python_ok: bool) -> Readiness {
+    let model = model.trim();
+    let vendor = model.split(':').next().unwrap_or_default();
+    if matches!(vendor, "chatgpt" | "codex") {
+        if checking {
+            return Readiness {
+                label: "Checking ChatGPT…".into(),
+                hint: "Verifying Codex sign-in".into(),
+                color: C_AMBER,
+            };
+        }
+        let (label, hint, color) = match state {
+            Some(0) => ("ChatGPT connected", "Codex sign-in ready", C_GREEN),
+            Some(2) => (
+                "Codex not installed",
+                "Install OpenAI Codex from Microsoft Store",
+                C_RED,
+            ),
+            Some(3) => (
+                "ChatGPT sign-in needed",
+                "Open Settings and click Sign in ChatGPT",
+                C_AMBER,
+            ),
+            Some(4) => ("ChatGPT model not listed", "Account lacks the required model", C_AMBER),
+            Some(5) | Some(6) => ("ChatGPT sign-in failed", "Open Settings and try Connect ChatGPT", C_RED),
+            Some(7) | Some(8) => ("Python not found", "Launch with Start-Freefall.cmd", C_RED),
+            Some(_) => ("ChatGPT check failed", "Click Retry ChatGPT in Settings", C_AMBER),
+            None => ("ChatGPT not checked", "Open Settings to connect ChatGPT", C_MUTED),
+        };
+        return Readiness {
+            label: label.into(),
+            hint: hint.into(),
+            color,
+        };
+    }
+    if model.is_empty() || model == app::DEMO_MODEL {
+        return Readiness {
+            label: "Demo · offline".into(),
+            hint: "Plans only; no key needed".into(),
+            color: C_MUTED,
+        };
+    }
+    if !python_ok {
+        return Readiness {
+            label: "Python not found".into(),
+            hint: "Launch Start-Freefall.cmd or set FREEFALL_PYTHON".into(),
+            color: C_RED,
+        };
+    }
+    match app::key_env(model) {
+        None => Readiness {
+            label: "Ready · no key".into(),
+            hint: "Runs on this computer".into(),
+            color: C_GREEN,
+        },
+        Some(env) => {
+            if key_present(env) {
+                Readiness {
+                    label: "API key saved".into(),
+                    hint: env.to_string(),
+                    color: C_GREEN,
+                }
+            } else {
+                Readiness {
+                    label: "No API key".into(),
+                    hint: "Open Settings to add one".into(),
+                    color: C_AMBER,
+                }
+            }
+        }
+    }
+}
+
+fn refresh_readiness(ui: &mut Ui) {
+    let ready = readiness_for(&ui.settings.model, ui.chatgpt_state, ui.checking_chatgpt, ui.python_ok);
+    let summary = app::model_label(&ui.settings.model, &ui.compat_label);
+    let changed = ready.label != ui.ready.label
+        || ready.hint != ui.ready.hint
+        || ready.color != ui.ready.color
+        || summary != ui.model_summary;
+    ui.ready = ready;
+    ui.model_summary = summary;
+    if changed {
+        // SAFETY: our own window.
+        unsafe {
+            let _ = InvalidateRect(Some(ui.main), None, false);
+        }
+    }
+}
+
+fn dot_color(color: COLORREF) -> COLORREF {
+    if color == C_GREEN {
+        C_GREEN
+    } else if color == C_AMBER {
+        C_AMBER
+    } else if color == C_RED {
+        C_RED
+    } else {
+        C_MUTED
+    }
+}
+
 // ------------------------------------------------------------ Credential Manager
 
 fn credential_target(env: &str) -> HSTRING {
@@ -440,6 +697,12 @@ fn write_key(env: &str, key: &str) -> Result<(), String> {
     };
     // SAFETY: every pointer in `cred` outlives the call.
     unsafe { CredWriteW(&cred, 0) }.map_err(|e| format!("Credential Manager: {e}"))
+}
+
+/// A key saved in Credential Manager or already present in this process's
+/// environment (the brain inherits it either way).
+fn key_present(env: &str) -> bool {
+    read_key(env).is_some() || std::env::var_os(env).is_some()
 }
 
 // ------------------------------------------------------------------- the brain
@@ -495,18 +758,37 @@ fn kill_on_close_job() -> Result<HANDLE, String> {
 
 /// Start a brain unless one is already listening on the loopback port. A brain
 /// the user (or another Freefall) started is used as is and not killed on exit.
-fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi)) -> Result<Option<Brain>, String> {
+/// Returns an empty error when Stop interrupted the start; callers must not
+/// show that as a failure.
+fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi), stop: &AtomicBool) -> Result<Option<Brain>, String> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(String::new());
+    }
     if brain_up() {
         return Ok(None);
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let (python, args) = app::brain_launch(&exe, &settings.model, &|k| std::env::var(k).ok(), &|p| p.exists())
-        .ok_or("No brain found. Install Freefall with the MSI, or set FREEFALL_PYTHON to a Python with the brain.")?;
+    let (python, args) = app::brain_launch(&exe, &settings.model, &|k| std::env::var(k).ok(), &|p| p.exists()).ok_or(
+        "No brain Python found. Launch Freefall with Start-Freefall.cmd, install the MSI, or set FREEFALL_PYTHON.",
+    )?;
     ui(ToUi::Status("Starting the brain".into()));
     let mut cmd = Command::new(python);
     cmd.args(args).args(["--stt", settings.speech_model()]);
     cmd.env("FREEFALL_EXPLICIT_SPEECH", "1");
     cmd.env("FREEFALL_STT_EARLY", "off"); // audio arrives as one completed utterance
+    // A source checkout must run *this* checkout's brain even when the app was
+    // started directly (no Start-Freefall.cmd), not an older editable install.
+    let installed = exe
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map(|p| p.join("brain").join("python").join("python.exe"));
+    if !installed.is_some_and(|p| p.exists())
+        && let Some(root) = app::source_root(&exe, &|p| p.exists())
+    {
+        cmd.current_dir(&root);
+        cmd.env("PYTHONPATH", root.join("src"));
+        cmd.env("PYTHONSAFEPATH", "1");
+    }
     if let Some(env) = app::speech_key(settings.speech_model())
         && let Some(key) = read_key(&env)
     {
@@ -538,6 +820,10 @@ fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi)) -> Result<Option<Brain>,
         .map_err(|e| format!("brain job: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) {
+            // Dropping `brain` closes its job and ends the whole process tree.
+            return Err(String::new());
+        }
         if brain_up() {
             return Ok(Some(brain));
         }
@@ -573,7 +859,12 @@ fn resolve_target(s: &Settings, front: Option<isize>) -> Result<Option<(TargetBi
 
 /// Owns the session: connects on the first ask, runs tasks, sends frames
 /// while a task runs, and forwards what the window shows.
-fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut settings: Settings) {
+fn worker(
+    rx: Receiver<ToWorker>,
+    ui: impl Fn(ToUi) + Clone + 'static,
+    mut settings: Settings,
+    stop_requested: Arc<AtomicBool>,
+) {
     if let Err(e) = win::init() {
         return ui(ToUi::Line(e));
     }
@@ -596,8 +887,14 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                    brain: &mut Option<Brain>,
                    target: Option<&(TargetBinding, String)>|
      -> Result<Client<WsTransport>, String> {
+        if stop_requested.load(Ordering::Relaxed) {
+            return Err(String::new());
+        }
         if brain.as_mut().is_none_or(Brain::exited) {
-            *brain = ensure_brain(settings, &ui)?;
+            *brain = ensure_brain(settings, &ui, &stop_requested)?;
+        }
+        if stop_requested.load(Ordering::Relaxed) {
+            return Err(String::new());
         }
         let mut cfg = ClientConfig::new(crate::CLIENT_NAME);
         cfg.mode = settings.mode;
@@ -645,6 +942,11 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
         let show_step = ui.clone();
         c.set_step_observer(Box::new(move |ev| show_step(ToUi::Step(ev))));
         let created = c.start(Duration::from_secs(5))?;
+        if stop_requested.load(Ordering::Relaxed) {
+            c.release_input();
+            return Err(String::new());
+        }
+        ui(ToUi::Connected(true));
         ui(ToUi::Status(match target {
             Some((_, name)) => format!("Connected to {}; sharing and reading only {name}", created.brain),
             None => format!("Connected to {}; sharing the full screen", created.brain),
@@ -660,28 +962,50 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
             },
         };
         // (Re)connect when there is no session or it works in another app.
-        let start =
-            |client: &mut Option<Client<WsTransport>>, brain: &mut Option<Brain>, bound: &mut Option<TargetBinding>| {
-                let target = match resolve_target(&settings, front) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        *client = None;
-                        return ui(ToUi::Line(e));
+        // False when the connection failed or Stop interrupted startup; the
+        // caller ends the card with Idle in that case.
+        let start = |client: &mut Option<Client<WsTransport>>,
+                     brain: &mut Option<Brain>,
+                     bound: &mut Option<TargetBinding>|
+         -> bool {
+            if stop_requested.load(Ordering::Relaxed) {
+                return false;
+            }
+            let target = match resolve_target(&settings, front) {
+                Ok(t) => t,
+                Err(e) => {
+                    if let Some(mut old) = client.take() {
+                        old.release_input();
+                        ui(ToUi::Connected(false));
                     }
-                };
-                if client.is_some() && *bound != target.as_ref().map(|(b, _)| *b) {
-                    *client = None;
-                }
-                if client.is_none() {
-                    match connect(&settings, brain, target.as_ref()) {
-                        Ok(c) => {
-                            *client = Some(c);
-                            *bound = target.map(|(b, _)| b);
-                        }
-                        Err(e) => ui(ToUi::Line(e)),
+                    if !stop_requested.load(Ordering::Relaxed) {
+                        ui(ToUi::Line(e));
                     }
+                    return false;
                 }
             };
+            if client.is_some() && *bound != target.as_ref().map(|(b, _)| *b) {
+                if let Some(mut old) = client.take() {
+                    old.release_input();
+                }
+                ui(ToUi::Connected(false));
+            }
+            if client.is_none() {
+                match connect(&settings, brain, target.as_ref()) {
+                    Ok(c) => {
+                        *client = Some(c);
+                        *bound = target.map(|(b, _)| b);
+                    }
+                    Err(e) => {
+                        if !e.is_empty() {
+                            ui(ToUi::Line(e));
+                        }
+                        return false;
+                    }
+                }
+            }
+            true
+        };
         match msg {
             Some(ToWorker::Quit) => break,
             Some(ToWorker::Target(h)) => front = h,
@@ -690,7 +1014,11 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                     ui(ToUi::Line("A task is already running. Press Stop first.".into()));
                     continue;
                 }
-                start(&mut client, &mut brain, &mut bound);
+                if !start(&mut client, &mut brain, &mut bound) {
+                    active = false;
+                    ui(ToUi::Idle);
+                    continue;
+                }
                 if let Some(c) = client.as_mut() {
                     let mut send = || -> Result<(), String> {
                         if !c.capture_once()? {
@@ -702,8 +1030,12 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                         Ok(()) => (active, last_frame) = (true, Instant::now()),
                         Err(e) => {
                             ui(ToUi::Line(e));
-                            client = None;
+                            if let Some(mut c) = client.take() {
+                                c.release_input();
+                            }
                             active = false;
+                            ui(ToUi::Connected(false));
+                            ui(ToUi::Idle);
                         }
                     }
                 }
@@ -713,7 +1045,11 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                     ui(ToUi::Line("A task is already running. Press Stop first.".into()));
                     continue;
                 }
-                start(&mut client, &mut brain, &mut bound);
+                if !start(&mut client, &mut brain, &mut bound) {
+                    active = false;
+                    ui(ToUi::Idle);
+                    continue;
+                }
                 if let Some(c) = client.as_mut() {
                     // Do not wait for server events between individual WASAPI packets.
                     let mut send = || -> Result<(), String> {
@@ -731,33 +1067,45 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                         Ok(()) => (active, last_frame) = (true, Instant::now()),
                         Err(e) => {
                             ui(ToUi::Line(format!("Error: {e}")));
-                            client = None; // discard any partially sent recording
+                            if let Some(mut c) = client.take() {
+                                c.release_input();
+                            }
                             active = false;
+                            ui(ToUi::Connected(false));
+                            ui(ToUi::Idle);
                         }
                     }
                 }
             }
             Some(ToWorker::Stop) => {
                 // A new session: what was queued never runs, held keys are let go.
+                stop_requested.store(false, Ordering::Relaxed);
                 if let Some(mut c) = client.take() {
                     c.release_input();
                 }
                 active = false;
+                ui(ToUi::Connected(false));
                 ui(ToUi::Idle);
                 ui(ToUi::StopProcessed);
                 ui(ToUi::Status("Stopped".into()));
             }
             Some(ToWorker::Mode(m)) => {
                 settings.mode = m;
-                client = None;
+                if let Some(mut c) = client.take() {
+                    c.release_input();
+                }
                 active = false;
+                ui(ToUi::Connected(false));
                 ui(ToUi::Idle);
             }
             Some(ToWorker::Reconfigure(s)) => {
                 settings = s;
-                client = None;
+                if let Some(mut c) = client.take() {
+                    c.release_input();
+                }
                 brain = None; // Reload both models and any updated credentials.
                 active = false;
+                ui(ToUi::Connected(false));
                 ui(ToUi::Idle);
             }
             Some(ToWorker::InsertAnswer(text)) => {
@@ -782,7 +1130,10 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                     };
                     if let Err(e) = send() {
                         ui(ToUi::Line(e));
-                        client = None;
+                        if let Some(mut c) = client.take() {
+                            c.release_input();
+                        }
+                        ui(ToUi::Connected(false));
                     }
                 }
             }
@@ -790,8 +1141,19 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
         }
         let Some(c) = client.as_mut() else { continue };
         let step = c.poll_user().and_then(|_| c.pump(Duration::from_millis(50)));
+        if stop_requested.load(Ordering::Relaxed) {
+            // Stop clicked while the socket was busy: drop the session now and
+            // let the queued Stop message acknowledge it on the next iteration.
+            if let Some(mut c) = client.take() {
+                c.release_input();
+            }
+            active = false;
+            ui(ToUi::Connected(false));
+            continue;
+        }
         if c.stopped() {
             ui(ToUi::Line("Stopped: Esc pressed twice".into()));
+            ui(ToUi::Connected(false));
             ui(ToUi::Idle);
             client = None;
             active = false;
@@ -810,6 +1172,7 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
             Ok(None) => {}
             Err(e) => {
                 ui(ToUi::Line(e));
+                ui(ToUi::Connected(false));
                 ui(ToUi::Idle);
                 client = None;
                 active = false;
@@ -955,25 +1318,120 @@ fn sample_front(ui: &mut Ui) {
     }
 }
 
-fn confirm_provider(ui: &mut Ui) -> bool {
-    // Configurable servers need fresh consent on launch and after Save.
-    // Reopening the dialog on every keypress would consume every push-to-talk.
+/// Whether the person still has to accept the provider disclosure this session.
+fn disclosure_pending(ui: &Ui) -> bool {
     let provider = ui.settings.consent_id();
-    if !ui.settings.needs_disclosure() || ui.session_consent.as_ref() == Some(&provider) {
-        return true;
-    }
-    if message_box(
-        ui.main,
-        &ui.settings.disclosure_text(),
-        MB_OKCANCEL | MB_ICONINFORMATION,
-    ) != IDOK
-    {
-        return false;
-    }
+    ui.settings.needs_disclosure() && ui.session_consent.as_ref() != Some(&provider)
+}
+
+fn record_disclosure(ui: &mut Ui) {
+    let provider = ui.settings.consent_id();
     ui.session_consent = Some(provider.clone());
     ui.settings.disclosed_to = Some(provider);
     save_settings(&ui.settings);
-    true
+}
+
+/// Show an in-window consent prompt (never a modal MessageBox, so the popover
+/// stays responsive and the prompt cannot be hidden behind the main window).
+fn request_consent(ui: &mut Ui, title: String, text: String, action: ConsentAction) {
+    ui.consent = Some(ConsentPrompt { title, text, action });
+    ui.point = None;
+    ui.talk_overlay = false;
+    ui.talk_until = None;
+    ui.awaiting_transcript = false;
+    clear_companion(ui);
+    set_status(ui, "Consent needed");
+    card_changed(ui);
+}
+
+/// Start a typed task after disclosure was accepted.
+fn send_task(ui: &mut Ui, text: String) {
+    if ui.card.is_active() {
+        history(ui, "A task is still running. Press Stop first.");
+        return;
+    }
+    if ui.stopping {
+        history(ui, "Stopping. Try again in a moment.");
+        return;
+    }
+    ui.stop_requested.store(false, Ordering::Relaxed);
+    set_text(ui.main, ID_ASK, "");
+    // Start the card at once; the brain's task update replaces the title.
+    ui.card = app::CardModel {
+        title: text.clone(),
+        state: "active".into(),
+        started: Some(Instant::now()),
+        ..Default::default()
+    };
+    card_changed(ui);
+    append_history(ui.main, &format!("> {text}"));
+    draw_ink(ui, app::Ink::Clear);
+    let _ = ui.worker.send(ToWorker::Target(ui.front));
+    if ui.worker.send(ToWorker::Task(text)).is_err() {
+        ui.card.stop(Instant::now());
+        card_changed(ui);
+        set_status_for(ui, "Stopped", 5.0);
+        history(ui, "The Freefall worker stopped. Restart Freefall.");
+    }
+}
+
+/// Send a completed push-to-talk recording after disclosure was accepted.
+fn send_voice_request(ui: &mut Ui, pcm: Vec<u8>, pointer: Option<[f64; 2]>) {
+    if ui.stopping {
+        cancel_talk(ui);
+        return;
+    }
+    ui.stop_requested.store(false, Ordering::Relaxed);
+    ui.awaiting_transcript = true;
+    let _ = ui.worker.send(ToWorker::Target(ui.front));
+    if ui.worker.send(ToWorker::Voice(pcm, pointer)).is_err() {
+        ui.awaiting_transcript = false;
+        cancel_talk(ui);
+        set_status_for(ui, "Mic error", 5.0);
+        history(ui, "Voice input stopped. Restart Freefall.");
+    }
+}
+
+/// The Allow / Cancel buttons in the consent panel.
+fn answer_consent(ui: &mut Ui, allow: bool) {
+    let Some(prompt) = ui.consent.take() else {
+        return;
+    };
+    match (allow, prompt.action) {
+        (true, ConsentAction::SendTask(text)) => {
+            record_disclosure(ui);
+            send_task(ui, text);
+        }
+        (true, ConsentAction::SendVoice(pcm, pointer)) => {
+            record_disclosure(ui);
+            send_voice_request(ui, pcm, pointer);
+        }
+        (true, ConsentAction::SaveDrive) => {
+            do_save_from_window(ui, true);
+        }
+        (false, ConsentAction::SendTask(_)) => {
+            set_status(ui, "Waiting for you");
+            history(ui, "Not sent: disclosure declined.");
+        }
+        (false, ConsentAction::SendVoice(..)) => {
+            set_status(ui, "Waiting for you");
+            history(ui, "Voice not sent: disclosure declined.");
+            let _ = ui.voice.send(None);
+        }
+        (false, ConsentAction::SaveDrive) => {
+            ui.drive_checked = false;
+            // SAFETY: our own button.
+            unsafe {
+                let _ = InvalidateRect(Some(item(ui.main, ID_DRIVE)), None, false);
+            }
+            history(ui, "Drive mode was not allowed.");
+        }
+    }
+    card_changed(ui);
+    // SAFETY: our own window; repaint the consent panel area and controls.
+    unsafe {
+        let _ = InvalidateRect(Some(ui.main), None, false);
+    }
 }
 
 fn mic_held(mouse: bool) -> bool {
@@ -1003,7 +1461,7 @@ fn cancel_talk(ui: &mut Ui) {
 }
 
 fn talk_start(ui: &mut Ui, mouse: bool) {
-    if ui.talking.is_some() || ui.stopping || ui.card.is_active() {
+    if ui.talking.is_some() || ui.stopping || ui.card.is_active() || ui.consent.is_some() {
         return;
     }
     if ui.awaiting_transcript {
@@ -1079,27 +1537,31 @@ fn recorded(ui: &mut Ui, id: u64, result: Result<Vec<u8>, String>) {
             "No microphone signal. Check mute and the Windows default input device.".into()
         }
         Ok(pcm) => {
-            if !confirm_provider(ui) {
-                cancel_talk(ui);
-                set_status(ui, "Waiting for you");
-                history(ui, "Voice not sent: disclosure declined.");
-                set_companion(ui, "Error", "Not sent".into(), Some(3.0));
-                return;
-            }
             // Prefer the pointer saved at release; if a late worker line raced
             // ahead of the recording thread, the current pointer is just as good.
             let pointer = ui.released.take().flatten().or_else(cursor_point);
-            ui.awaiting_transcript = true;
-            let _ = ui.worker.send(ToWorker::Target(ui.front));
-            if ui.worker.send(ToWorker::Voice(pcm, pointer)).is_ok() {
+            if disclosure_pending(ui) {
+                clear_companion(ui);
+                let text = ui.settings.disclosure_text();
+                request_consent(
+                    ui,
+                    "Allow sharing with this provider?".into(),
+                    text,
+                    ConsentAction::SendVoice(pcm, pointer),
+                );
                 return;
             }
-            "Voice input stopped. Restart Freefall.".into()
+            if ui.stopping {
+                cancel_talk(ui);
+                return;
+            }
+            send_voice_request(ui, pcm, pointer);
+            return;
         }
         Err(e) => format!("{e}. Check the Windows microphone settings."),
     };
     cancel_talk(ui);
-    set_status(ui, "Mic stopped");
+    set_status_for(ui, "Mic error", 6.0);
     history(ui, &error);
     set_companion(ui, "Error", "Check mic".into(), Some(4.0));
 }
@@ -1184,6 +1646,7 @@ fn get_text(parent: HWND, id: i32) -> String {
 /// The status text is stored in a hidden STATIC and painted by the parent
 /// together with its coloured dot; repaint the header when it changes.
 fn set_status(ui: &mut Ui, text: &str) {
+    ui.status_until = None;
     set_text(ui.main, ID_STATUS, text);
     // SAFETY: our own window.
     unsafe {
@@ -1195,6 +1658,12 @@ fn set_status(ui: &mut Ui, text: &str) {
         };
         let _ = InvalidateRect(Some(ui.main), Some(&rc), false);
     }
+}
+
+/// A header status that reverts to "Waiting for you" after `secs` once idle.
+fn set_status_for(ui: &mut Ui, text: &str, secs: f64) {
+    set_status(ui, text);
+    ui.status_until = Some(Instant::now() + Duration::from_secs_f64(secs));
 }
 
 /// Append to the hidden history edit control: a plain-text log of the session
@@ -1237,12 +1706,11 @@ fn card_changed(ui: &mut Ui) {
             }
         }
         let stop = item(ui.main, ID_STOP);
-        let want_stop = !ui.card.is_empty() && ui.card.is_active();
-        if !stop.0.is_null() && ui.stop_shown != want_stop {
-            // Only touch the Stop pill when its visibility flips: invalidating it
-            // on every 200 ms card tick made it flicker between background and label.
-            ui.stop_shown = want_stop;
-            let _ = ShowWindow(stop, if ui.stop_shown { SW_SHOWNA } else { SW_HIDE });
+        // Stop stays visible in every state; only its style changes (red and
+        // active while a task runs or Stop is being processed, muted when idle).
+        let active_style = ui.card.is_active() || ui.stopping;
+        if !stop.0.is_null() && ui.stop_shown != active_style {
+            ui.stop_shown = active_style;
             let _ = InvalidateRect(Some(stop), None, false);
         }
         let _ = InvalidateRect(Some(ui.main), None, false);
@@ -1403,7 +1871,8 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
     unsafe {
         let _ = ShowWindow(item(h, ID_SEND), SW_HIDE);
     }
-    // Stop pill in the task card's title row; shown only while the card has content.
+    // Stop pill in the task card's title row: always visible and clickable,
+    // muted while idle, red while a task runs or Stop is being processed.
     control(
         h,
         w!("BUTTON"),
@@ -1414,9 +1883,6 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
         ID_STOP,
         fonts.label,
     );
-    unsafe {
-        let _ = ShowWindow(item(h, ID_STOP), SW_HIDE);
-    }
     // Mode cells come right after the main controls in tab order; the gear has
     // a real window text so screen readers name the button "Settings".
     create_modes(h, s.drive_allowed, fonts);
@@ -1530,7 +1996,7 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
         "Save",
         BS_OWNERDRAW as u32 | WS_TABSTOP.0,
         Default::default(),
-        [338, 712, 82, 30],
+        [344, 712, 76, 30],
         ID_SAVE,
         fonts.button,
     );
@@ -1540,10 +2006,23 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
         "Connect ChatGPT",
         BS_OWNERDRAW as u32 | WS_TABSTOP.0,
         Default::default(),
-        [20, 712, 212, 30],
+        [20, 712, 198, 30],
         ID_CHATGPT,
         fonts.button,
     );
+    // Test buttons beside the Task API key and Voice API key labels.
+    for (id, y) in [(ID_TEST_TASK, 496), (ID_TEST_VOICE, 554)] {
+        control(
+            h,
+            w!("BUTTON"),
+            "Test",
+            BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+            Default::default(),
+            [368, y, 52, 20],
+            id,
+            fonts.small,
+        );
+    }
     // SAFETY: our own child controls; the settings sheet starts folded.
     unsafe {
         for id in [
@@ -1554,6 +2033,8 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
             ID_SPEAK,
             ID_SAVE,
             ID_CHATGPT,
+            ID_TEST_TASK,
+            ID_TEST_VOICE,
             ID_SPEECH,
             ID_SPEECH_KEY,
         ] {
@@ -1562,10 +2043,61 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
     }
 }
 
+fn chatgpt_button_label(checking: bool, state: Option<i32>) -> &'static str {
+    if checking {
+        return "Checking…";
+    }
+    match state {
+        Some(0) => "ChatGPT connected",
+        Some(2) => "Install Codex",
+        Some(3) => "Sign in ChatGPT",
+        Some(4) => "Model not listed",
+        Some(5) => "Sign-in failed",
+        Some(6) => "Sign-in timed out",
+        Some(7) => "Python missing",
+        Some(_) => "Retry ChatGPT",
+        None => "Connect ChatGPT",
+    }
+}
+
+/// Reload the settings sheet's fields from the saved settings so a draft left
+/// behind by closing the sheet (or a background probe) can never diverge from
+/// what is actually running.
+fn sync_settings_fields(ui: &mut Ui) {
+    set_text(ui.main, ID_MODEL, &ui.settings.model);
+    set_text(ui.main, ID_KEY, "");
+    set_text(ui.main, ID_SPEECH, &ui.settings.speech);
+    set_text(ui.main, ID_SPEECH_KEY, "");
+    set_text(ui.main, ID_PRIVATE, &ui.settings.private);
+    ui.drive_checked = ui.settings.drive_allowed;
+    ui.speak_checked = ui.settings.speak;
+    ui.save_flash_until = None;
+    set_text(ui.main, ID_SAVE, "Save");
+    if !ui.testing_task {
+        set_text(ui.main, ID_TEST_TASK, "Test");
+    }
+    if !ui.testing_voice {
+        set_text(ui.main, ID_TEST_VOICE, "Test");
+    }
+    if !ui.checking_chatgpt {
+        set_text(ui.main, ID_CHATGPT, chatgpt_button_label(false, ui.chatgpt_state));
+    }
+    // SAFETY: our own child controls.
+    unsafe {
+        for id in [ID_SAVE, ID_CHATGPT, ID_TEST_TASK, ID_TEST_VOICE, ID_DRIVE, ID_SPEAK] {
+            let _ = InvalidateRect(Some(item(ui.main, id)), None, false);
+        }
+    }
+}
+
 /// Show or fold the settings sheet, keeping the popover's bottom edge in place.
 fn toggle_settings(ui: &mut Ui) {
     ui.settings_open = !ui.settings_open;
     let open = ui.settings_open;
+    if open {
+        sync_settings_fields(ui);
+        refresh_readiness(ui);
+    }
     let mut rc = RECT::default();
     let h = if open { px(H_SETTINGS) } else { px(H_COMPACT) };
     let w = px(WIN_W);
@@ -1585,6 +2117,8 @@ fn toggle_settings(ui: &mut Ui) {
             ID_SPEAK,
             ID_SAVE,
             ID_CHATGPT,
+            ID_TEST_TASK,
+            ID_TEST_VOICE,
             ID_SPEECH,
             ID_SPEECH_KEY,
         ] {
@@ -1592,19 +2126,171 @@ fn toggle_settings(ui: &mut Ui) {
         }
         let _ = InvalidateRect(Some(ui.main), None, true);
     }
+    if open && ui.chatgpt_state.is_none() && !ui.checking_chatgpt {
+        start_chatgpt_probe(ui, false);
+    }
+}
+
+/// Probe ChatGPT readiness in the background. `explicit` is the Connect
+/// ChatGPT button: it may run official `codex login` when signed out and may
+/// fill the model field only when it is empty or still the demo model.
+fn start_chatgpt_probe(ui: &mut Ui, explicit: bool) {
+    if ui.checking_chatgpt {
+        return;
+    }
+    let (draft_model, draft_speech) = if explicit {
+        (
+            get_text(ui.main, ID_MODEL).trim().to_string(),
+            get_text(ui.main, ID_SPEECH).trim().to_string(),
+        )
+    } else {
+        (ui.settings.model.clone(), ui.settings.speech.clone())
+    };
+    let mut model_for_speech = draft_model;
+    if model_for_speech.is_empty() || model_for_speech == app::DEMO_MODEL {
+        model_for_speech = app::CHATGPT_MODEL.into();
+    }
+    let need_speech = app::needs_chatgpt_speech(&model_for_speech, &draft_speech);
+    let mut extra: Vec<String> = Vec::new();
+    if explicit {
+        extra.push("--login".into());
+    }
+    if !need_speech {
+        extra.push("--no-speech".into());
+    }
+    ui.checking_chatgpt = true;
+    set_text(ui.main, ID_CHATGPT, if explicit { "Connecting…" } else { "Checking…" });
+    // SAFETY: our own button.
+    unsafe {
+        let _ = InvalidateRect(Some(item(ui.main, ID_CHATGPT)), None, false);
+    }
+    refresh_readiness(ui);
+    let post = ui.post.clone();
+    std::thread::spawn(move || {
+        let refs: Vec<&str> = extra.iter().map(String::as_str).collect();
+        let (code, _) = run_probe("freefall.windows_chatgpt", &refs, &[]);
+        post(ToUi::ChatGptReady { code, explicit });
+    });
+}
+
+/// One of the settings sheet's Test buttons: checks the draft task model or
+/// speech model in a background Python probe (a tiny live task call for API
+/// providers; a readiness check for ChatGPT; no audio is sent for speech).
+fn start_test(ui: &mut Ui, kind: app::TestKind) {
+    if ui.consent.is_some() {
+        set_status(ui, "Answer the prompt first");
+        return;
+    }
+    let busy = match kind {
+        app::TestKind::Task => ui.testing_task,
+        app::TestKind::Voice => ui.testing_voice,
+    };
+    if busy {
+        return;
+    }
+    let (button, spec, envs, kind_arg) = match kind {
+        app::TestKind::Task => {
+            let raw = get_text(ui.main, ID_MODEL).trim().to_string();
+            let model = if raw.is_empty() {
+                app::DEMO_MODEL.to_string()
+            } else {
+                raw
+            };
+            if !app::valid_model(&model) {
+                history(
+                    ui,
+                    "Enter a supported task model before testing, e.g. openai-compatible:deepseek-v4.1-flash.",
+                );
+                return;
+            }
+            let mut envs = Vec::new();
+            if let Some(env) = app::key_env(&model) {
+                let typed = get_text(ui.main, ID_KEY).trim().to_string();
+                let value = if !typed.is_empty() { Some(typed) } else { read_key(env) };
+                if let Some(v) = value {
+                    envs.push((env.to_string(), v));
+                }
+            }
+            (ID_TEST_TASK, model, envs, "task")
+        }
+        app::TestKind::Voice => {
+            let raw_model = get_text(ui.main, ID_MODEL).trim().to_string();
+            let raw_speech = get_text(ui.main, ID_SPEECH).trim().to_string();
+            if !app::valid_speech(&raw_speech) {
+                history(ui, "Choose a supported speech model before testing.");
+                return;
+            }
+            let speech = app::effective_speech(&raw_model, &raw_speech);
+            let mut envs = Vec::new();
+            if let Some(env) = app::speech_key(&speech) {
+                let typed = get_text(ui.main, ID_SPEECH_KEY).trim().to_string();
+                let value = if !typed.is_empty() { Some(typed) } else { read_key(&env) };
+                if let Some(v) = value {
+                    envs.push((env, v));
+                }
+            }
+            (ID_TEST_VOICE, speech, envs, "voice")
+        }
+    };
+    match kind {
+        app::TestKind::Task => ui.testing_task = true,
+        app::TestKind::Voice => ui.testing_voice = true,
+    }
+    set_text(ui.main, button, "Testing…");
+    // SAFETY: our own button.
+    unsafe {
+        let _ = InvalidateRect(Some(item(ui.main, button)), None, false);
+    }
+    let post = ui.post.clone();
+    std::thread::spawn(move || {
+        let (code, message) = run_probe("freefall.windows_test", &[kind_arg, &spec], &envs);
+        post(ToUi::Tested {
+            kind,
+            spec,
+            code,
+            message,
+        });
+    });
 }
 
 fn save_from_window(ui: &mut Ui) {
+    do_save_from_window(ui, false);
+}
+
+fn do_save_from_window(ui: &mut Ui, drive_approved: bool) {
     if ui.talking.is_some() || ui.released.is_some() || ui.talk_until.is_some() {
         history(ui, "Finish voice input or press Stop before changing models.");
         return;
     }
-    if ui.checking_chatgpt {
-        history(ui, "Wait for the ChatGPT connection check before saving.");
+    if ui.stopping {
+        history(ui, "Stopping. Try again in a moment.");
+        return;
+    }
+    if ui.consent.is_some() {
+        set_status(ui, "Answer the prompt first");
+        return;
+    }
+    if ui.card.is_active() {
+        history(
+            ui,
+            "Press Stop before changing models or speech while a task is running.",
+        );
         return;
     }
     let prev_drive = ui.settings.drive_allowed;
-    let model = get_text(ui.main, ID_MODEL).trim().to_string();
+    let raw_model = get_text(ui.main, ID_MODEL).trim().to_string();
+    let model = if raw_model.is_empty() {
+        app::DEMO_MODEL.to_string()
+    } else {
+        raw_model
+    };
+    if !app::valid_model(&model) {
+        history(
+            ui,
+            "Task model must be vendor:model, e.g. openai-compatible:deepseek-v4.1-flash or chatgpt:gpt-6.1-terra.",
+        );
+        return;
+    }
     let key = get_text(ui.main, ID_KEY);
     let speech = get_text(ui.main, ID_SPEECH).trim().to_string();
     let voice_key = get_text(ui.main, ID_SPEECH_KEY);
@@ -1617,20 +2303,16 @@ fn save_from_window(ui: &mut Ui) {
         return;
     }
     let drive = ui.drive_checked;
-    if drive && !ui.settings.drive_allowed {
-        let ok = message_box(
-            ui.main,
-            "Drive mode uses your real mouse and keyboard, like a person. Touching the mouse or keyboard takes over, and Esc twice stops everything. Allow it?",
-            MB_YESNO | MB_ICONWARNING,
-        ) == IDYES;
-        if !ok {
-            ui.drive_checked = false;
-            // SAFETY: our own button.
-            unsafe {
-                let _ = InvalidateRect(Some(item(ui.main, ID_DRIVE)), None, false);
-            }
-            return;
-        }
+    if drive && !ui.settings.drive_allowed && !drive_approved {
+        // In-window consent, never a modal MessageBox that can disable the popover.
+        request_consent(
+            ui,
+            "Allow Drive mode?".into(),
+            "Drive mode uses your real mouse and keyboard, like a person. Touching the mouse or keyboard takes over, and Esc twice stops everything. Allow it?"
+                .into(),
+            ConsentAction::SaveDrive,
+        );
+        return;
     }
     if !key.is_empty() {
         let Some(env) = app::key_env(&model) else {
@@ -1655,11 +2337,7 @@ fn save_from_window(ui: &mut Ui) {
     }
     let mut s = ui.settings.clone();
     s.speech = speech;
-    s.model = if model.is_empty() {
-        app::DEMO_MODEL.into()
-    } else {
-        model
-    };
+    s.model = model.clone();
     s.drive_allowed = drive;
     s.private = get_text(ui.main, ID_PRIVATE).trim().to_string();
     s.speak = ui.speak_checked;
@@ -1673,11 +2351,23 @@ fn save_from_window(ui: &mut Ui) {
     let modes_changed = prev_drive != s.drive_allowed;
     ui.session_consent = None;
     ui.settings = s.clone();
+    // Show exactly what was saved in the field (normalized) and confirm on Save.
+    set_text(ui.main, ID_MODEL, &model);
+    set_text(ui.main, ID_SPEECH, &s.speech);
+    set_text(ui.main, ID_SAVE, "Saved ✓");
+    ui.save_flash_until = Some(Instant::now() + Duration::from_millis(1600));
+    // SAFETY: our own controls.
+    unsafe {
+        for id in [ID_SAVE, ID_MODEL, ID_SPEECH, ID_SPEECH_KEY, ID_KEY] {
+            let _ = InvalidateRect(Some(item(ui.main, id)), None, false);
+        }
+    }
     let _ = ui.worker.send(ToWorker::Reconfigure(s));
     if modes_changed {
         rebuild_modes(ui.main, ui.settings.drive_allowed, &ui.fonts);
     }
     invalidate_modes(ui);
+    refresh_readiness(ui);
     history(
         ui,
         &format!(
@@ -1688,15 +2378,10 @@ fn save_from_window(ui: &mut Ui) {
     );
 }
 
-fn message_box(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    // SAFETY: plain strings, our own window as owner.
-    unsafe { MessageBoxW(Some(owner), &wide(text), w!("Freefall"), style | MB_SETFOREGROUND) }
-}
-
 fn on_command(ui: &mut Ui, id: i32, code: u32) {
     match id {
         ID_SEND if code == 0 => {
-            if ui.talking.is_some() || ui.released.is_some() {
+            if ui.talking.is_some() || ui.released.is_some() || ui.stopping || ui.consent.is_some() {
                 return;
             }
             let text = get_text(ui.main, ID_ASK).trim().to_string();
@@ -1707,35 +2392,68 @@ fn on_command(ui: &mut Ui, id: i32, code: u32) {
                 history(ui, "A task is still running. Press Stop first.");
                 return;
             }
-            if !confirm_provider(ui) {
+            if disclosure_pending(ui) {
+                let disclosure = ui.settings.disclosure_text();
+                request_consent(
+                    ui,
+                    "Allow sharing with this provider?".into(),
+                    disclosure,
+                    ConsentAction::SendTask(text),
+                );
                 return;
             }
-            set_text(ui.main, ID_ASK, "");
-            // Start the card at once; the brain's task update replaces the title.
-            ui.card = app::CardModel {
-                title: text.clone(),
-                state: "active".into(),
-                started: Some(Instant::now()),
-                ..Default::default()
-            };
-            card_changed(ui);
-            append_history(ui.main, &format!("> {text}"));
-            draw_ink(ui, app::Ink::Clear);
-            let _ = ui.worker.send(ToWorker::Target(ui.front));
-            let _ = ui.worker.send(ToWorker::Task(text));
+            send_task(ui, text);
         }
         ID_STOP if code == 0 => {
+            // Acknowledge at once in the UI: Stop must never look dead while a
+            // model request, recording or brain start is in flight.
             cancel_talk(ui);
+            if let Some(prompt) = ui.consent.take() {
+                if matches!(prompt.action, ConsentAction::SaveDrive) {
+                    ui.drive_checked = false;
+                    // SAFETY: our own button.
+                    unsafe {
+                        let _ = InvalidateRect(Some(item(ui.main, ID_DRIVE)), None, false);
+                    }
+                }
+            }
+            ui.point = None;
+            clear_companion(ui);
             draw_ink(ui, app::Ink::Clear);
             let _ = ui.voice.send(None);
-            if !ui.stopping {
-                ui.stopping = ui.worker.send(ToWorker::Stop).is_ok();
-            }
             answer_confirm(ui, false);
+            if !ui.stopping {
+                ui.stop_requested.store(true, Ordering::Relaxed);
+                ui.stopping = true;
+                set_status(ui, "Stopping…");
+                card_changed(ui);
+                if ui.worker.send(ToWorker::Stop).is_err() {
+                    ui.stopping = false;
+                    ui.stop_requested.store(false, Ordering::Relaxed);
+                    set_status_for(ui, "Stopped", 4.0);
+                    card_changed(ui);
+                }
+            }
+            // SAFETY: our own window; repaint the consent panel / card / Stop.
+            unsafe {
+                let _ = InvalidateRect(Some(ui.main), None, false);
+            }
         }
         id if (ID_MODE_BASE..ID_MODE_BASE + 4).contains(&id) && code == 0 => {
             if ui.talking.is_some() || ui.released.is_some() || ui.talk_until.is_some() {
                 history(ui, "Finish voice input or press Stop before changing modes.");
+                return;
+            }
+            if ui.stopping {
+                history(ui, "Stopping. Try again in a moment.");
+                return;
+            }
+            if ui.consent.is_some() {
+                history(ui, "Answer the prompt on the card first.");
+                return;
+            }
+            if ui.card.is_active() {
+                history(ui, "Press Stop before changing modes while a task is running.");
                 return;
             }
             let idx = (id - ID_MODE_BASE) as usize;
@@ -1766,30 +2484,9 @@ fn on_command(ui: &mut Ui, id: i32, code: u32) {
             }
         }
         ID_GEAR if code == 0 => toggle_settings(ui),
-        ID_CHATGPT if code == 0 && !ui.checking_chatgpt => {
-            ui.checking_chatgpt = true;
-            set_text(ui.main, ID_CHATGPT, "Connecting…");
-            let post = ui.post.clone();
-            std::thread::spawn(move || {
-                use std::os::windows::process::CommandExt;
-                let exe = std::env::current_exe().ok();
-                let py = exe.and_then(|e| app::brain_python(&e, &|k| std::env::var(k).ok(), &|p| p.exists()));
-                let code = py.and_then(|(python, isolated)| {
-                    let args: &[&str] = if isolated {
-                        &["-I", "-B", "-m", "freefall.windows_chatgpt"]
-                    } else {
-                        &["-P", "-B", "-m", "freefall.windows_chatgpt"]
-                    };
-                    Command::new(python)
-                        .args(args)
-                        .creation_flags(0x0800_0000)
-                        .output()
-                        .ok()
-                        .and_then(|o| o.status.code())
-                });
-                post(ToUi::ChatGptReady(code.unwrap_or(1)));
-            });
-        }
+        ID_CHATGPT if code == 0 => start_chatgpt_probe(ui, true),
+        ID_TEST_TASK if code == 0 => start_test(ui, app::TestKind::Task),
+        ID_TEST_VOICE if code == 0 => start_test(ui, app::TestKind::Voice),
         ID_SAVE if code == 0 => save_from_window(ui),
         ID_NOW | ID_CANCEL => answer_confirm(ui, id == ID_NOW),
         _ => {}
@@ -2016,6 +2713,33 @@ fn companion_tick(ui: &mut Ui) {
             set_status(ui, "Waiting for you");
         }
     }
+    // Transient header statuses (Stopped, Mic error) revert once idle, so the
+    // window does not keep a stale "Mic stopped" forever.
+    if let Some(until) = ui.status_until
+        && Instant::now() >= until
+    {
+        ui.status_until = None;
+        let busy =
+            ui.card.is_active() || ui.talking.is_some() || ui.released.is_some() || ui.stopping || ui.consent.is_some();
+        if !busy {
+            set_status(ui, "Waiting for you");
+        }
+    }
+    // "Saved ✓" on the Save button flashes back to "Save".
+    if let Some(until) = ui.save_flash_until
+        && Instant::now() >= until
+    {
+        ui.save_flash_until = None;
+        if get_text(ui.main, ID_SAVE) == "Saved ✓" {
+            set_text(ui.main, ID_SAVE, "Save");
+            // SAFETY: our own button.
+            unsafe {
+                let _ = InvalidateRect(Some(item(ui.main, ID_SAVE)), None, false);
+            }
+        }
+    }
+    // Pick up keys added or removed in Credential Manager, and ChatGPT state.
+    refresh_readiness(ui);
 }
 
 fn show_point(ui: &mut Ui, at: Option<[f64; 2]>, line: String) {
@@ -2051,8 +2775,12 @@ fn drain_worker(ui: &mut Ui) {
                 let holding = ui.talking.is_some() && !task_state;
                 let transcribing =
                     ui.talk_overlay && matches!(ui.talk_until, Some(until) if Instant::now() < until) && !task_state;
-                if !holding && !transcribing {
-                    set_status(ui, &shown);
+                if !holding && !transcribing && !ui.stopping {
+                    if shown == "Stopped" {
+                        set_status_for(ui, "Stopped", 4.0);
+                    } else {
+                        set_status(ui, &shown);
+                    }
                     ui.talk_overlay = false;
                     ui.talk_until = None;
                     if ui.released.is_none() {
@@ -2065,13 +2793,16 @@ fn drain_worker(ui: &mut Ui) {
                         "Thinking" => set_companion(ui, "Thinking", "Thinking".into(), None),
                         "Working" => set_companion(ui, "Working", "Working".into(), None),
                         "Paused" => set_companion(ui, "Paused", "Paused".into(), None),
-                        "Waiting for you" => clear_companion(ui),
+                        "Waiting for you" | "Stopped" => clear_companion(ui),
                         _ => {}
                     }
                 }
             }
             ToUi::Line(l) if !l.is_empty() => end_line(ui, &l, true),
             ToUi::Say(text) => {
+                if ui.stopping || ui.consent.is_some() {
+                    continue;
+                }
                 if ui.released.is_none() {
                     ui.awaiting_transcript = false;
                 }
@@ -2125,43 +2856,155 @@ fn drain_worker(ui: &mut Ui) {
                 card_changed(ui);
             }
             ToUi::Recorded(id, result) => recorded(ui, id, result),
-            ToUi::ChatGptReady(code) => {
+            ToUi::Connected(on) => {
+                ui.brain_connected = on;
+                refresh_readiness(ui);
+            }
+            ToUi::ChatGptReady { code, explicit } => {
                 ui.checking_chatgpt = false;
-                set_text(
-                    ui.main,
-                    ID_CHATGPT,
-                    if code == 0 {
-                        "ChatGPT connected"
-                    } else {
-                        "Retry ChatGPT"
-                    },
-                );
+                ui.chatgpt_state = Some(code);
+                set_text(ui.main, ID_CHATGPT, chatgpt_button_label(false, Some(code)));
+                // SAFETY: our own button.
                 unsafe {
                     let _ = InvalidateRect(Some(item(ui.main, ID_CHATGPT)), None, false);
                 }
-                let message = match code {
-                    0 => {
+                if code == 0 && explicit {
+                    // Never silently switch providers: fill ChatGPT only when the
+                    // field is empty or still the offline demo. A key the person
+                    // typed for another provider is never cleared.
+                    let draft = get_text(ui.main, ID_MODEL).trim().to_string();
+                    if draft.is_empty() || draft == app::DEMO_MODEL {
                         set_text(ui.main, ID_MODEL, app::CHATGPT_MODEL);
-                        set_text(ui.main, ID_KEY, "");
-                        "GPT-6.1 Terra connected through ChatGPT. Click Save to use it for the next task."
+                        // SAFETY: our own edit.
+                        unsafe {
+                            let _ = InvalidateRect(Some(item(ui.main, ID_MODEL)), None, false);
+                        }
                     }
-                    2 => "Install OpenAI Codex from the Microsoft Store, then retry.",
-                    3 => "Sign in with ChatGPT in Codex, then retry.",
-                    4 => {
-                        "This account does not list GPT-6.1 Terra or the GPT-6.3 Astra speech model. Your saved model is unchanged."
+                }
+                refresh_readiness(ui);
+                if explicit {
+                    let draft = get_text(ui.main, ID_MODEL).trim().to_string();
+                    let message = match code {
+                        0 if draft.starts_with("chatgpt:") || draft.starts_with("codex:") => {
+                            "ChatGPT is connected. Click Save to use it for the next task."
+                        }
+                        0 => "ChatGPT is connected. Task model unchanged; enter chatgpt:gpt-6.1-terra to use ChatGPT.",
+                        2 => {
+                            "OpenAI Codex was not found. Install OpenAI Codex from the Microsoft Store, then click Connect ChatGPT again."
+                        }
+                        3 => {
+                            "Codex is installed but not signed in. Click Sign in ChatGPT to sign in with your ChatGPT account."
+                        }
+                        4 => {
+                            "This ChatGPT account does not list the required model (gpt-6.1-terra, or the ChatGPT speech model when selected). Task model unchanged."
+                        }
+                        5 => {
+                            "ChatGPT sign-in did not finish. Complete sign-in in the Codex window or run codex login in a terminal, then retry."
+                        }
+                        6 => "ChatGPT sign-in timed out. Click Connect ChatGPT to try again.",
+                        7 => {
+                            "Freefall's Python was not found, so the ChatGPT check could not run. Launch with Start-Freefall.cmd or set FREEFALL_PYTHON."
+                        }
+                        8 => "Could not start the ChatGPT check. Run freefall doctor.",
+                        _ => {
+                            "ChatGPT check failed: Codex app-server did not answer. Click Retry ChatGPT or run freefall doctor."
+                        }
+                    };
+                    history(ui, message);
+                }
+            }
+            ToUi::Tested {
+                kind,
+                spec,
+                code,
+                message,
+            } => {
+                let button = match kind {
+                    app::TestKind::Task => {
+                        ui.testing_task = false;
+                        ID_TEST_TASK
                     }
-                    _ => "ChatGPT connection failed. Check Codex and the Freefall Python installation.",
+                    app::TestKind::Voice => {
+                        ui.testing_voice = false;
+                        ID_TEST_VOICE
+                    }
                 };
-                history(ui, message);
+                set_text(ui.main, button, "Test");
+                // SAFETY: our own button.
+                unsafe {
+                    let _ = InvalidateRect(Some(item(ui.main, button)), None, false);
+                }
+                let chatgpt = spec.starts_with("chatgpt:") || spec.starts_with("codex:");
+                let line = match (kind, code) {
+                    (app::TestKind::Task, 0) if chatgpt => {
+                        format!("Task test passed: ChatGPT is ready ({spec}).")
+                    }
+                    (app::TestKind::Task, 0) => format!("Task test passed: {spec} replied."),
+                    (app::TestKind::Task, 2) if chatgpt => {
+                        "Task test failed: OpenAI Codex was not found. Install it from the Microsoft Store.".into()
+                    }
+                    (app::TestKind::Task, 2) => format!(
+                        "Task test failed: no API key accepted for {spec}. Paste the key in Task API key and Save, then test again."
+                    ),
+                    (app::TestKind::Task, 3) if chatgpt => {
+                        "Task test failed: ChatGPT is not signed in. Click Sign in ChatGPT.".into()
+                    }
+                    (app::TestKind::Task, 3) => format!("Task test failed: unsupported task model {spec}."),
+                    (app::TestKind::Task, 1) if chatgpt => {
+                        "Task test failed: ChatGPT check did not answer. Run freefall doctor.".into()
+                    }
+                    (app::TestKind::Task, 4) if chatgpt => {
+                        "Task test failed: this ChatGPT account does not list gpt-6.1-terra.".into()
+                    }
+                    (app::TestKind::Task, 4) if !message.is_empty() => format!("Task test failed: {message}"),
+                    (app::TestKind::Task, 4) => "Task test failed: the provider rejected the request.".into(),
+                    (app::TestKind::Task, 5) => "Task test timed out waiting for the provider.".into(),
+                    (app::TestKind::Task, 7) => {
+                        "Task test failed: Freefall's Python was not found. Launch with Start-Freefall.cmd or set FREEFALL_PYTHON.".into()
+                    }
+                    (app::TestKind::Task, 8) => "Task test failed: could not start the Python probe.".into(),
+                    (app::TestKind::Task, _) if !message.is_empty() => {
+                        format!("Task test failed: {message}")
+                    }
+                    (app::TestKind::Task, c) => format!("Task test failed (code {c})."),
+                    (app::TestKind::Voice, 0) if !message.is_empty() => {
+                        format!("Voice test passed: {message}.")
+                    }
+                    (app::TestKind::Voice, 0) => format!("Voice test passed: {spec} is ready."),
+                    (app::TestKind::Voice, 2) => {
+                        let extra = if message.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({message})")
+                        };
+                        format!(
+                            "Voice test failed: missing API key or ChatGPT sign-in{extra}. Save the key and test again."
+                        )
+                    }
+                    (app::TestKind::Voice, 7) => {
+                        "Voice test failed: Freefall's Python was not found. Launch with Start-Freefall.cmd or set FREEFALL_PYTHON.".into()
+                    }
+                    (app::TestKind::Voice, 8) => "Voice test failed: could not start the Python probe.".into(),
+                    (app::TestKind::Voice, _) if !message.is_empty() => {
+                        format!("Voice test failed: {message}")
+                    }
+                    (app::TestKind::Voice, c) => format!("Voice test failed (code {c})."),
+                };
+                history(ui, &line);
             }
             ToUi::StopProcessed => {
                 ui.stopping = false;
                 ui.awaiting_transcript = false;
+                card_changed(ui);
+                // SAFETY: our own button.
+                unsafe {
+                    let _ = InvalidateRect(Some(item(ui.main, ID_STOP)), None, false);
+                }
             }
             ToUi::Idle => {
                 // The task is over (done, stopped, Paused/Listening, error or
-                // Stop): end the card so its timer stops and Stop hides, and
-                // clear every transient overlay.
+                // Stop): end the card so its timer stops and Stop turns muted,
+                // and clear every transient overlay.
                 ui.point = None;
                 clear_companion(ui);
                 ui.awaiting_transcript = false;
@@ -2173,9 +3016,23 @@ fn drain_worker(ui: &mut Ui) {
     }
 }
 
+/// Add a short, actionable hint for authentication failures (usually a key
+/// pasted for the wrong provider, e.g. an OpenCode key under DeepSeek).
+fn with_error_hint(l: &str) -> String {
+    if l.starts_with("Error:") {
+        let lower = l.to_lowercase();
+        if lower.contains("401") || lower.contains("authentication_error") || lower.contains("invalid credential") {
+            return format!("{l} — check the Task API key for this model in Settings.");
+        }
+    }
+    l.to_string()
+}
+
 /// A status line (an error, a task result): optionally a card note, the hidden
 /// log, then the status text and companion it implies.
 fn end_line(ui: &mut Ui, l: &str, note: bool) {
+    let shown_line = with_error_hint(l);
+    let l = shown_line.as_str();
     if note {
         ui.card.apply_note(l);
     }
@@ -2358,11 +3215,12 @@ fn tray_menu(main: HWND) {
             ID_TRAY_STARTUP => {
                 let enable = !launch_at_login_enabled();
                 if let Err(e) = set_launch_at_login(enable) {
-                    message_box(
-                        main,
-                        &format!("Could not change Launch at login: {e}"),
-                        MB_OK | MB_ICONERROR,
-                    );
+                    // A card note, never a modal dialog that could block the popover.
+                    let line = format!("Could not change Launch at login: {e}");
+                    with_ui(|ui| {
+                        history(ui, &line);
+                        repaint_main(ui.main);
+                    });
                 }
             }
             ID_QUIT => {
@@ -2471,14 +3329,35 @@ const CARD_R: [i32; 4] = [16, 240, 408, 208];
 const ACT_COPY: [i32; 4] = [29, 410, 40, 24];
 const ACT_INSERT: [i32; 4] = [73, 410, 44, 24];
 const ACT_DISMISS: [i32; 4] = [121, 410, 52, 24];
+/// Consent panel buttons (design pixels, inside the card).
+const CONSENT_CANCEL: [i32; 4] = [219, 404, 92, 28];
+const CONSENT_ALLOW: [i32; 4] = [319, 404, 92, 28];
+/// Clicking the empty card's model/readiness block opens Settings.
+const READY_RECT: [i32; 4] = [60, 356, 320, 60];
 
 fn in_rect(x: i32, y: i32, r: [i32; 4]) -> bool {
     x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
 }
 
-fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, talk_keys: &str, demo_model: bool) {
+/// Extra state the card needs for its empty state and header.
+struct CardInfo<'a> {
+    talk_keys: &'a str,
+    demo_model: bool,
+    summary: &'a str,
+    ready: &'a Readiness,
+    brain_connected: bool,
+}
+
+fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, info: &CardInfo<'_>) {
+    let CardInfo {
+        talk_keys,
+        demo_model,
+        summary,
+        ready,
+        brain_connected,
+    } = *info;
     if card.is_empty() {
-        let top = if demo_model { 296 } else { 322 };
+        let top = if demo_model { 296 } else { 304 };
         text(
             dc,
             &format!("Ask Freefall above, or hold {talk_keys} to talk."),
@@ -2513,6 +3392,15 @@ fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, talk_keys: &str, de
                 fonts.tiny,
                 TXT_C,
             );
+        } else {
+            // Always-visible model and readiness block; clicking it opens Settings.
+            text(dc, summary, [29, 366, 382, 20], C_TEXT, fonts.caption, TXT_C);
+            let line = if brain_connected && ready.color == C_GREEN {
+                format!("{} · session connected", ready.label)
+            } else {
+                format!("{} · {}", ready.label, ready.hint)
+            };
+            text(dc, &line, [29, 390, 382, 20], ready.color, fonts.tiny, TXT_C);
         }
         return;
     }
@@ -2639,6 +3527,19 @@ fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, talk_keys: &str, de
     }
 }
 
+/// Consent panel drawn inside the card: title, disclosure/warning and the two
+/// custom hit-tested buttons (Allow / Cancel).
+fn paint_consent(dc: HDC, fonts: &Fonts, title: &str, body: &str) {
+    text(dc, title, [29, 250, 300, 24], C_TEXT, fonts.heading, TXT_L);
+    // Single line breaks between paragraphs so the whole disclosure fits.
+    let compact = body.replace("\n\n", "\n");
+    text_wrap(dc, &compact, [29, 278, 382, 122], C_SUB, fonts.small);
+    rr(dc, CONSENT_CANCEL, 8, C_WHITE, Some(C_BORDER));
+    text(dc, "Cancel", CONSENT_CANCEL, C_TEXT, fonts.label, TXT_C);
+    rr(dc, CONSENT_ALLOW, 8, C_ACCENT, None);
+    text(dc, "Allow", CONSENT_ALLOW, C_WHITE, fonts.label, TXT_C);
+}
+
 /// Put `text` on the Windows clipboard as Unicode text.
 fn clipboard_set(text: &str) -> bool {
     use windows::Win32::Foundation::GlobalFree;
@@ -2700,7 +3601,22 @@ fn click_answer(ui: &mut Ui, x: i32, y: i32) {
 fn paint_main(dc: HDC, hwnd: HWND, _w: i32, _h: i32) {
     // Design-space size; clipped to the window's physical rect.
     solid(dc, [0, 0, WIN_W, H_SETTINGS], C_BG);
-    let (fonts, open, mode, talk_keys, card, demo_model) = with_ui(|ui| {
+    let (
+        fonts,
+        open,
+        mode,
+        talk_keys,
+        card,
+        demo_model,
+        summary,
+        ready,
+        brain_connected,
+        consent,
+        stopping,
+        chatgpt_state,
+        checking_chatgpt,
+        python_ok,
+    ) = with_ui(|ui| {
         (
             ui.fonts,
             ui.settings_open,
@@ -2708,6 +3624,14 @@ fn paint_main(dc: HDC, hwnd: HWND, _w: i32, _h: i32) {
             ui.talk_keys.clone(),
             ui.card.clone(),
             ui.settings.model == app::DEMO_MODEL,
+            ui.model_summary.clone(),
+            ui.ready.clone(),
+            ui.brain_connected,
+            ui.consent.as_ref().map(|p| (p.title.clone(), p.text.clone())),
+            ui.stopping,
+            ui.chatgpt_state,
+            ui.checking_chatgpt,
+            ui.python_ok,
         )
     })
     .unwrap_or_else(|| {
@@ -2718,6 +3642,18 @@ fn paint_main(dc: HDC, hwnd: HWND, _w: i32, _h: i32) {
             "Ctrl+Space".to_string(),
             app::CardModel::default(),
             false,
+            String::new(),
+            Readiness {
+                label: String::new(),
+                hint: String::new(),
+                color: C_MUTED,
+            },
+            false,
+            None,
+            false,
+            None,
+            false,
+            true,
         )
     });
 
@@ -2777,10 +3713,47 @@ fn paint_main(dc: HDC, hwnd: HWND, _w: i32, _h: i32) {
     text(dc, mode_help(mode), [18, 162, 404, 22], C_SUB, fonts.small, TXT_L);
     solid(dc, [0, 196, WIN_W, 1], C_HAIR);
 
-    // "Now" and the task card (title row with the Stop pill, steps, notes).
-    text(dc, "Now", [18, 213, 120, 20], C_MUTED, fonts.caption, TXT_L);
+    // "Now": running state on the left; the active model and its readiness
+    // dot stay visible on the right even while the settings sheet is folded.
+    text(dc, "Now", [18, 213, 44, 20], C_MUTED, fonts.caption, TXT_L);
+    if stopping {
+        text(dc, "Stopping…", [60, 213, 100, 20], C_MUTED, fonts.caption, TXT_L);
+    } else if card.is_active() {
+        text(dc, "Running", [60, 213, 100, 20], C_ACCENT, fonts.caption, TXT_L);
+    }
+    if !summary.is_empty() {
+        let mw = text_width(dc, &summary, fonts.tiny).min(238);
+        let mdot_x = (422 - mw - 9).max(175) as f32;
+        // SAFETY: an antialiased 6 px readiness dot in our own memory DC.
+        unsafe {
+            let _ = win::aa::rr_alpha_aa(
+                dc,
+                mdot_x - 3.0,
+                223.0 - 3.0,
+                6.0,
+                6.0,
+                3.0,
+                argb(dot_color(ready.color), 0xFF),
+            );
+        }
+        text(dc, &summary, [180, 211, 242, 24], C_SUB, fonts.tiny, TXT_R);
+    }
+
+    // Task card (title row with the always-visible Stop pill, steps, notes) or
+    // an in-window consent prompt in its place.
     rr(dc, CARD_R, 12, C_CARD, None);
-    paint_card(dc, &fonts, &card, &talk_keys, demo_model);
+    if let Some((title, body)) = &consent {
+        paint_consent(dc, &fonts, title, body);
+    } else {
+        let info = CardInfo {
+            talk_keys: &talk_keys,
+            demo_model,
+            summary: &summary,
+            ready: &ready,
+            brain_connected,
+        };
+        paint_card(dc, &fonts, &card, &info);
+    }
 
     // Settings sheet (gear): fields, switches, Save.
     if open {
@@ -2796,7 +3769,7 @@ fn paint_main(dc: HDC, hwnd: HWND, _w: i32, _h: i32) {
             TXT_L,
         );
         for (y, title) in [(498, "Task API key"), (556, "Voice API key")] {
-            text(dc, title, [284, y, 136, 16], C_MUTED, fonts.tiny, TXT_L);
+            text(dc, title, [284, y, 80, 16], C_MUTED, fonts.tiny, TXT_L);
             rr(dc, [284, y + 18, 136, 30], 8, C_FIELD, Some(C_FIELD_BORDER));
         }
         text(
@@ -2809,7 +3782,30 @@ fn paint_main(dc: HDC, hwnd: HWND, _w: i32, _h: i32) {
         );
         rr(dc, [20, 632, 400, 30], 8, C_FIELD, Some(C_FIELD_BORDER));
         solid(dc, [20, 700, 400, 1], C_HAIR);
-        text(dc, "No API key", [240, 710, 94, 34], C_MUTED, fonts.tiny, TXT_C);
+        // Status of the model currently in the Task model field (draft), e.g.
+        // "API key saved / OPENAI_COMPATIBLE_API_KEY" or "ChatGPT connected".
+        let draft_model = get_text(hwnd, ID_MODEL).trim().to_string();
+        let draft = readiness_for(&draft_model, chatgpt_state, checking_chatgpt, python_ok);
+        text(dc, &draft.label, [222, 706, 118, 16], draft.color, fonts.tiny, TXT_C);
+        let detail = if draft_model.starts_with("chatgpt:") || draft_model.starts_with("codex:") {
+            match chatgpt_state {
+                Some(0) => "Codex sign-in ready".to_string(),
+                Some(2) => "Install Codex".to_string(),
+                Some(3) => "Click Sign in ChatGPT".to_string(),
+                _ => "Click Connect ChatGPT".to_string(),
+            }
+        } else if app::key_env(&draft_model).is_some() {
+            if draft.color == C_GREEN {
+                "Credential Manager".to_string()
+            } else {
+                "Add key & Save".to_string()
+            }
+        } else if draft_model.is_empty() || draft_model == app::DEMO_MODEL {
+            "No key needed".to_string()
+        } else {
+            draft.hint.clone()
+        };
+        text(dc, &detail, [222, 722, 118, 16], C_MUTED, fonts.tiny, TXT_C);
     }
 }
 /// Owner-drawn controls: the gear, Stop pill, mode segments, switches and Save.
@@ -2851,15 +3847,17 @@ fn draw_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
             }
         }
         ID_STOP => {
-            let fill = if pressed { C_HOVER } else { C_WHITE };
+            let active = ui.card.is_active() || ui.stopping;
+            let fill = if pressed { C_PRESS } else { C_WHITE };
             rr(dc, [x, y, w, h], h / 2, fill, Some(C_BORDER));
-            // Red rounded square, then the label.
-            rr(dc, [x + 9, y + (h - 9) / 2, 9, 9], 2, C_RED, None);
+            // Red rounded square while active/stopping; muted square while idle.
+            let glyph = if active { C_RED } else { C_TRACK_OFF };
+            rr(dc, [x + 9, y + (h - 9) / 2, 9, 9], 2, glyph, None);
             text(
                 dc,
                 &hwnd_text(dis.hwndItem),
                 [x + 23, y, w - 25, h],
-                C_TEXT,
+                if active { C_TEXT } else { C_MUTED },
                 ui.fonts.label,
                 TXT_L,
             );
@@ -2884,14 +3882,18 @@ fn draw_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
         ID_SAVE | ID_CHATGPT => {
             let fill = if pressed { C_PRESS } else { C_WHITE };
             rr(dc, [x, y, w, h], 8, fill, Some(C_BORDER));
-            text(
-                dc,
-                &hwnd_text(dis.hwndItem),
-                [x, y, w, h],
-                C_TEXT,
-                ui.fonts.button,
-                TXT_C,
-            );
+            let label = hwnd_text(dis.hwndItem);
+            let color = if id == ID_SAVE && label.starts_with("Saved") {
+                C_GREEN
+            } else {
+                C_TEXT
+            };
+            text(dc, &label, [x, y, w, h], color, ui.fonts.button, TXT_C);
+        }
+        ID_TEST_TASK | ID_TEST_VOICE => {
+            let fill = if pressed { C_PRESS } else { C_WHITE };
+            rr(dc, [x, y, w, h], 6, fill, Some(C_BORDER));
+            text(dc, &hwnd_text(dis.hwndItem), [x, y, w, h], C_TEXT, ui.fonts.tiny, TXT_C);
         }
         id if (ID_MODE_BASE..ID_MODE_BASE + 4).contains(&id) => {
             let idx = (id - ID_MODE_BASE) as usize;
@@ -3153,11 +4155,24 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let s = ui_scale();
             let x = (((lp.0 & 0xffff) as i32) as f32 / s).round() as i32;
             let y = ((((lp.0 >> 16) & 0xffff) as i32) as f32 / s).round() as i32;
-            if (21..62).contains(&x) && (62..99).contains(&y) {
-                with_ui(|ui| talk_start(ui, true));
-            } else {
-                with_ui(|ui| click_answer(ui, x, y));
-            }
+            with_ui(|ui| {
+                if ui.consent.is_some() {
+                    // The prompt owns the card: only Allow / Cancel respond.
+                    if in_rect(x, y, CONSENT_ALLOW) {
+                        answer_consent(ui, true);
+                    } else if in_rect(x, y, CONSENT_CANCEL) {
+                        answer_consent(ui, false);
+                    }
+                    return;
+                }
+                if (21..62).contains(&x) && (62..99).contains(&y) {
+                    talk_start(ui, true);
+                } else if ui.card.is_empty() && !ui.settings_open && in_rect(x, y, READY_RECT) {
+                    toggle_settings(ui);
+                } else {
+                    click_answer(ui, x, y);
+                }
+            });
             LRESULT(0)
         }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_TALK => {
@@ -3994,11 +5009,17 @@ fn run_inner() -> Result<(), String> {
     };
     let drive_checked = settings.drive_allowed;
     let speak_checked = settings.speak;
+    let compat_label = compat_config_label();
+    let python_ok = python_available();
+    let ready = readiness_for(&settings.model, None, false, python_ok);
+    let model_summary = app::model_label(&settings.model, &compat_label);
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let worker_stop = stop_requested.clone();
     let worker_settings = settings.clone();
     let poster: Arc<dyn Fn(ToUi) + Send + Sync> = Arc::new(post.clone());
     let (voice_tx, voice_rx) = mpsc::channel();
     std::thread::spawn(move || speaker(voice_rx));
-    let worker_thread = std::thread::spawn(move || worker(worker_rx, post, worker_settings));
+    let worker_thread = std::thread::spawn(move || worker(worker_rx, post, worker_settings, worker_stop));
     UI.with(|u| {
         *u.borrow_mut() = Some(Ui {
             main,
@@ -4020,6 +5041,18 @@ fn run_inner() -> Result<(), String> {
             post: poster,
             session_consent: None,
             checking_chatgpt: false,
+            chatgpt_state: None,
+            testing_task: false,
+            testing_voice: false,
+            consent: None,
+            ready,
+            model_summary,
+            compat_label,
+            python_ok,
+            brain_connected: false,
+            stop_requested,
+            status_until: None,
+            save_flash_until: None,
             stopping: false,
             pending: None,
             point: None,
@@ -4035,6 +5068,20 @@ fn run_inner() -> Result<(), String> {
             stop_shown: false,
         })
     });
+    // One noninteractive ChatGPT readiness check on startup (no login prompt):
+    // fills the Connect button label and the Now-row readiness dot.
+    with_ui(|ui| start_chatgpt_probe(ui, false));
+    if std::env::var_os("FREEFALL_UI_DEMO_CONSENT").is_some() {
+        // UI preview only: shows the in-window consent panel with sample text.
+        with_ui(|ui| {
+            request_consent(
+                ui,
+                "Share with the configured OpenAI-compatible server?".into(),
+                ui.settings.disclosure_text(),
+                ConsentAction::SendTask("demo".into()),
+            );
+        });
+    }
     if talk_keys.starts_with("the talk keys") {
         with_ui(|ui| {
             history(
