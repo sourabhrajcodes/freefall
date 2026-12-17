@@ -6,6 +6,9 @@
 //! `freefall-linux` crates add the real capture, accessibility and input
 //! backends behind the traits in [`backend`].
 
+#[cfg(windows)]
+mod windows_launch;
+
 pub mod backend;
 pub mod fakes;
 pub mod lines;

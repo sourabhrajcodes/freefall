@@ -15,6 +15,8 @@ pub const BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
 pub const BRAIN_PORT: u16 = 8765;
 /// The model when none is saved: the scripted demo, no key and no network.
 pub const DEMO_MODEL: &str = "fake:demo";
+/// Model selected by Connect ChatGPT. The model field remains editable.
+pub const CHATGPT_MODEL: &str = "chatgpt:gpt-6.1-terra";
 /// Confirmation countdown, seconds: as the macOS app (Settings > Safety, 1-10, default 3).
 pub const COUNTDOWN_S: f64 = 3.0;
 /// Where saved keys live in Windows Credential Manager: `Freefall:<ENV NAME>`.
@@ -34,11 +36,19 @@ pub enum ToUi {
     /// Ask the person; send the answer on `reply` (false when the countdown ends).
     Confirm {
         summary: String,
-        seconds: f64,
+        /// Monotonic deadline of the countdown.
+        until: std::time::Instant,
         reply: Sender<bool>,
     },
     /// The task ended: hide the companion.
     Idle,
+    /// The Stop request was processed.
+    StopProcessed,
+    /// ChatGPT readiness: 0 ready, 2 no Codex, 3 not signed in, 4 model
+    /// missing, any other value a failure.
+    ChatGptReady(i32),
+    /// A recording finished: its id and the PCM16 24 kHz mono audio, or an error.
+    Recorded(u64, Result<Vec<u8>, String>),
     /// Guide mode ink to draw (global physical pixels), or `Ink::Clear`.
     Ink(Ink),
 }
@@ -49,10 +59,8 @@ pub enum ToWorker {
     Task(String),
     Stop,
     Mode(Mode),
-    /// PCM16, 24 kHz, mono, while the talk keys are held.
-    Audio(Vec<u8>),
-    /// The talk keys were let go, with the pointer then.
-    AudioEnd(Option<[f64; 2]>),
+    /// A complete push-to-talk recording (PCM16, 24 kHz, mono) and the pointer position at release.
+    Voice(Vec<u8>, Option<[f64; 2]>),
     /// Saved settings changed: a new session (and brain) on the next ask.
     Reconfigure(Settings),
     /// The window that was in front when the person asked (not Freefall's):
@@ -66,6 +74,7 @@ pub enum ToWorker {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub model: String,
+    pub speech: String,
     pub mode: Mode,
     pub drive_allowed: bool,
     /// Speak replies with the Windows voice, on this computer (off by default, as on macOS).
@@ -81,6 +90,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             model: DEMO_MODEL.into(),
+            speech: AUTO_SPEECH.into(),
             mode: Mode::Background,
             drive_allowed: false,
             speak: false,
@@ -97,6 +107,7 @@ impl Settings {
             let v = v.trim();
             match k.trim() {
                 "model" if !v.is_empty() => s.model = v.into(),
+                "speech" if valid_speech(v) => s.speech = v.into(),
                 "mode" => s.mode = Mode::parse(v).unwrap_or(s.mode),
                 "drive_allowed" => s.drive_allowed = v == "true",
                 "private" => s.private = v.into(),
@@ -113,14 +124,40 @@ impl Settings {
 
     pub fn format(&self) -> String {
         format!(
-            "model={}\nmode={}\ndrive_allowed={}\nspeak={}\nprivate={}\ndisclosed_to={}\n",
+            "model={}\nspeech={}\nmode={}\ndrive_allowed={}\nspeak={}\nprivate={}\ndisclosed_to={}\n",
             self.model,
+            self.speech,
             self.mode.as_str(),
             self.drive_allowed,
             self.speak,
             self.private,
             self.disclosed_to.as_deref().unwrap_or_default()
         )
+    }
+
+    pub fn speech_model(&self) -> &str {
+        if self.speech != AUTO_SPEECH {
+            return &self.speech;
+        }
+        if self.model.starts_with("chatgpt:") || self.model.starts_with("codex:") {
+            CHATGPT_SPEECH
+        } else {
+            "parakeet:v3"
+        }
+    }
+
+    pub fn consent_id(&self) -> String {
+        format!("{} | {}", self.provider(), self.speech_model())
+    }
+
+    pub fn disclosure_text(&self) -> String {
+        let voice = self.speech_model();
+        let audio = if local_speech(voice) {
+            format!("Audio is transcribed locally by {voice}.")
+        } else {
+            format!("Your recording goes to {} ({voice}) for transcription.", provider_name(voice))
+        };
+        format!("{} receives screen content, app text and your request, including any voice transcript.\n\n{audio}\n\nHold the microphone button or your talk keys while speaking. Release to send. Press Esc twice to stop a task.", self.provider())
     }
 
     /// Who gets the screen, voice and app text for this model.
@@ -130,7 +167,10 @@ impl Settings {
 
     /// The one-time disclosure must be accepted (again when the provider changes).
     pub fn needs_disclosure(&self) -> bool {
-        self.disclosed_to.as_deref() != Some(self.provider().as_str())
+        // The brain may change endpoints without changing the model name.
+        self.model.starts_with("openai-compatible:")
+            || self.speech_model().starts_with("openai-compatible:")
+            || self.disclosed_to.as_deref() != Some(self.consent_id().as_str())
     }
 }
 
@@ -238,23 +278,44 @@ pub fn ink(line: &str, m: &Mapping) -> Option<Ink> {
 
 pub fn provider_name(model: &str) -> String {
     match model.split(':').next().unwrap_or_default() {
+        "chatgpt" | "codex" => "ChatGPT via Codex".into(),
         "openai" | "openai-realtime" => "OpenAI".into(),
         "anthropic" => "Anthropic".into(),
         "gemini" | "gemini-live" | "gemini-computer-use" => "Google".into(),
         "openrouter" => "OpenRouter".into(),
         "deepseek" => "DeepSeek".into(),
+        "openai-compatible" => "the configured OpenAI-compatible server".into(),
         "fake" => "no one (the offline demo)".into(),
         "ollama" | "lmstudio" | "vllm" => "a model on this computer".into(),
         other => other.into(),
     }
 }
 
-/// The disclosure, as the macOS app words it.
-pub fn disclosure(provider: &str) -> String {
-    format!(
-        "Freefall sends your screen, your voice and the text of the app you are using to {provider}, \
-         while it is running. Press Esc twice to stop everything."
-    )
+pub const AUTO_SPEECH: &str = "Auto";
+pub const CHATGPT_SPEECH: &str = "chatgpt:gpt-6.3-astra";
+pub const SPEECH_OPTIONS: &[&str] = &[
+    AUTO_SPEECH, CHATGPT_SPEECH, "parakeet:v3", "whisper:small",
+    "openai:gpt-4o-mini-transcribe", "gemini:gemini-2.5-flash",
+    "openai-compatible:whisper-1", "whisper-local:whisper-1",
+];
+
+pub fn local_speech(spec: &str) -> bool {
+    matches!(spec, "parakeet:v3" | "whisper:small" | "whisper:turbo" | "canary:180m-flash")
+        || spec
+            .strip_prefix("whisper-local:")
+            .is_some_and(|m| !m.is_empty() && !m.contains(char::is_whitespace))
+}
+
+pub fn valid_speech(spec: &str) -> bool {
+    spec == AUTO_SPEECH || spec == CHATGPT_SPEECH || local_speech(spec)
+        || spec.split_once(':').is_some_and(|(vendor, model)| {
+            matches!(vendor, "openai" | "gemini" | "openai-compatible" | "deepseek")
+                && !model.is_empty() && !model.contains(char::is_whitespace)
+        })
+}
+
+pub fn speech_key(spec: &str) -> Option<String> {
+    key_env(spec).map(|env| format!("FREEFALL_VOICE_{env}"))
 }
 
 /// What the window shows for a brain event, if anything.
@@ -314,23 +375,49 @@ pub fn brain_launch(
         args.extend(["-m", "freefall.cli", "serve", "--provider", model].map(String::from));
         args
     };
-    let installed = exe.parent()?.parent()?.join("brain").join("python").join("python.exe");
-    if exists(&installed) {
-        return Some((installed, serve(vec!["-I".into(), "-B".into()])));
+    let (python, isolated) = brain_python(exe, env, exists)?;
+    let flags = if isolated {
+        vec!["-I".into(), "-B".into()]
+    } else {
+        vec!["-B".into()]
+    };
+    Some((python, serve(flags)))
+}
+
+/// The Python interpreter for auxiliary brain modules (ChatGPT readiness,
+/// Voice checks): same discovery as [`brain_launch`]. The bool is true when it
+/// is the installed, isolated copy (run it with `-I`).
+pub fn brain_python(
+    exe: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Option<(PathBuf, bool)> {
+    // A short path without a grandparent (e.g. `freefall-app.exe`) still falls
+    // back to FREEFALL_PYTHON instead of giving up.
+    let installed = exe
+        .parent()
+        .and_then(Path::parent)
+        .map(|p| p.join("brain").join("python").join("python.exe"));
+    if let Some(installed) = installed
+        && exists(&installed)
+    {
+        return Some((installed, true));
     }
     let python = PathBuf::from(env("FREEFALL_PYTHON").filter(|p| !p.trim().is_empty())?);
-    exists(&python).then(|| (python, serve(vec!["-B".into()])))
+    exists(&python).then_some((python, false))
 }
 
 /// The environment variable a model's key goes in, as the brain reads it
 /// (`config.py`'s DEFAULT_KEY_ENVS); None for models that need no key.
 pub fn key_env(model: &str) -> Option<&'static str> {
     match model.split(':').next().unwrap_or_default() {
+        "chatgpt" | "codex" => None,
         "openai" | "openai-realtime" => Some("OPENAI_API_KEY"),
         "anthropic" => Some("ANTHROPIC_API_KEY"),
         "gemini" | "gemini-live" | "gemini-computer-use" => Some("GEMINI_API_KEY"),
         "openrouter" => Some("OPENROUTER_API_KEY"),
         "deepseek" => Some("DEEPSEEK_API_KEY"),
+        "openai-compatible" => Some("OPENAI_COMPATIBLE_API_KEY"),
         _ => None,
     }
 }
@@ -357,6 +444,15 @@ pub fn mode_name(m: Mode) -> &'static str {
 mod tests {
     use super::*;
     use freefall_client_core::protocol::{ErrorEvent, LabelUpdated, Say, TaskUpdated};
+
+    #[test]
+    fn compatible_servers_do_not_reuse_provider_consent() {
+        let mut s = Settings::default();
+        s.model = "openai-compatible:test".into();
+        assert_eq!(s.provider(), "the configured OpenAI-compatible server");
+        s.disclosed_to = Some(s.provider());
+        assert!(s.needs_disclosure());
+    }
 
     #[test]
     fn the_window_shows_labels_replies_errors_and_task_ends() {
@@ -428,6 +524,31 @@ mod tests {
     }
 
     #[test]
+    fn speech_selection_is_independent_and_requires_fresh_consent() {
+        let mut s = Settings::parse("model=chatgpt:gpt-6.1-terra");
+        assert_eq!(s.speech_model(), CHATGPT_SPEECH);
+        s.disclosed_to = Some(s.consent_id());
+        s.speech = "whisper:small".into();
+        assert!(s.needs_disclosure());
+        assert_eq!(Settings::parse(&s.format()).speech_model(), "whisper:small");
+        s.model = "openai:gpt-6".into();
+        s.speech = AUTO_SPEECH.into();
+        assert_eq!(s.speech_model(), "parakeet:v3");
+        s.speech = "openai:gpt-4o-mini-transcribe".into();
+        assert_eq!(speech_key(s.speech_model()).as_deref(), Some("FREEFALL_VOICE_OPENAI_API_KEY"));
+        assert_ne!(speech_key(s.speech_model()).as_deref(), key_env(&s.model));
+        assert!(!valid_speech("unknown:bad"));
+    }
+
+    #[test]
+    fn chatgpt_uses_plan_sign_in() {
+        assert_eq!(key_env("chatgpt:"), None);
+        assert_eq!(provider_name("chatgpt:"), "ChatGPT via Codex");
+        assert_eq!(Settings::parse(&format!("model={CHATGPT_MODEL}\n")).model, CHATGPT_MODEL);
+        assert_eq!(key_env(CHATGPT_MODEL), None);
+    }
+
+    #[test]
     fn keys_go_in_the_variable_the_brain_reads() {
         assert_eq!(
             key_env("openrouter:google/gemini-3.1-flash-lite"),
@@ -442,11 +563,12 @@ mod tests {
     fn settings_round_trip_and_never_start_in_drive_unless_allowed() {
         let s = Settings {
             model: "openrouter:google/gemini-3.1-flash-lite".into(),
+            speech: AUTO_SPEECH.into(),
             mode: Mode::Guide,
             drive_allowed: true,
             speak: true,
             private: "notepad".into(),
-            disclosed_to: Some("OpenRouter".into()),
+            disclosed_to: Some("OpenRouter | parakeet:v3".into()),
         };
         assert_eq!(Settings::parse(&s.format()), s);
         assert_eq!(Settings::parse(""), Settings::default());
@@ -458,7 +580,7 @@ mod tests {
             ..s
         };
         assert!(other.needs_disclosure(), "a new provider is asked again");
-        assert!(disclosure("OpenAI").contains("your screen, your voice"));
+        assert!(other.disclosure_text().contains("locally"));
     }
 
     #[test]
@@ -538,5 +660,49 @@ mod tests {
         assert!(!modes(false).contains(&Mode::Drive));
         assert_eq!(modes(true).last(), Some(&Mode::Drive));
         assert_eq!(modes(false)[0], Mode::Background, "the app default, as on macOS");
+    }
+
+    #[test]
+    fn whisper_local_needs_a_model_name() {
+        assert!(!local_speech("whisper-local:"));
+        assert!(!valid_speech("whisper-local:"));
+        assert!(local_speech("whisper-local:whisper-1"));
+        assert!(valid_speech("whisper-local:whisper-1"));
+    }
+
+    #[test]
+    fn brain_python_and_launch_find_the_installed_copy_then_the_env() {
+        let exe = Path::new("/x/bin/freefall-app");
+        let installed = PathBuf::from("/x/brain/python/python.exe");
+        let none = |_: &str| None;
+        let (py, isolated) = brain_python(exe, &none, &|p| p == installed.as_path()).unwrap();
+        assert_eq!((py, isolated), (installed.clone(), true));
+        let (py, args) = brain_launch(exe, "fake:demo", &none, &|p| p == installed.as_path()).unwrap();
+        assert_eq!(py, installed);
+        assert_eq!(
+            args,
+            ["-I", "-B", "-m", "freefall.cli", "serve", "--provider", "fake:demo"]
+        );
+
+        let dev = PathBuf::from("/opt/python/python.exe");
+        let env = |k: &str| (k == "FREEFALL_PYTHON").then(|| "/opt/python/python.exe".to_string());
+        let exists = |p: &Path| p == dev.as_path();
+        let (py, isolated) = brain_python(exe, &env, &exists).unwrap();
+        assert_eq!((py, isolated), (dev.clone(), false));
+        let (py, args) = brain_launch(exe, "openai:x", &env, &exists).unwrap();
+        assert_eq!(py, dev);
+        assert_eq!(
+            args,
+            ["-B", "-m", "freefall.cli", "serve", "--provider", "openai:x"]
+        );
+
+        assert!(brain_python(exe, &none, &|_| false).is_none());
+        assert!(brain_python(exe, &env, &|_| false).is_none());
+        assert!(brain_launch(exe, "x", &env, &|_| false).is_none());
+
+        // A bare executable name has no parent directory to look for an
+        // installed copy next to, but FREEFALL_PYTHON still works.
+        let bare = Path::new("freefall-app.exe");
+        assert_eq!(brain_python(bare, &env, &exists), Some((dev, false)));
     }
 }

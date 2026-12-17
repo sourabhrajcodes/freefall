@@ -3,6 +3,7 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
+import uuid
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
@@ -68,11 +69,16 @@ class OpenAICompatibleProvider:
         self.base_url = base_url
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
+        # A stable id per conversation: OpenCode Console (Go / Zen) routes
+        # requests by the x-opencode-session header and answers 400 without it.
+        self._session = uuid.uuid4().hex
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
         if self._key:
             h["authorization"] = f"Bearer {self._key}"
+        if (urlsplit(self.base_url).hostname or "").endswith("opencode.ai"):
+            h["x-opencode-session"] = self._session
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:

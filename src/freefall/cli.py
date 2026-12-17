@@ -530,9 +530,12 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
         status = "ready" if issue is None else "not ready"
         return f"{cfg.stt}, audio stays on this device: {status}{lang}", issue
     if vendor != LOCAL_VENDOR:
+        if cfg.stt == "chatgpt:gpt-6.3-astra":  # signed-in Codex audio input, no API key
+            return f"{cfg.stt}, audio is sent through your ChatGPT sign-in (Codex CLI, no API key needed){lang}", None
         where = "sent to " + (cfg.base_url(vendor) or vendor)
         key = _key_vendor(cfg.stt)
-        missing = key is not None and cfg.api_key(key) is None
+        voice_env = "FREEFALL_VOICE_" + vendor.upper().replace("-", "_") + "_API_KEY"
+        missing = key is not None and not os.environ.get(voice_env) and cfg.api_key(vendor) is None
         line = f"{cfg.stt}, audio is {where}{lang}" + (" (key missing)" if missing else "")
         fix = None
         if missing:
@@ -1494,7 +1497,18 @@ def serve_notes(cfg: Config) -> list[str]:
         notes.append(f"safety checker {cfg.decider} has no key, using the offline 'local' checker")
         cfg.decider = "local"
     if (
-        not _vendor_has_key(cfg, cfg.stt)
+        os.environ.get("FREEFALL_EXPLICIT_SPEECH") == "1"
+        and not _vendor_has_key(cfg, cfg.stt)
+        and _key_vendor(cfg.provider) == "deepseek"
+        and _vendor_has_key(cfg, cfg.provider)
+    ):
+        notes.append(
+            f"speech-to-text {cfg.stt} has no key; keeping the explicitly configured voice instead of "
+            "falling back to deepseek:asr"
+        )
+    if (
+        os.environ.get("FREEFALL_EXPLICIT_SPEECH") != "1"
+        and not _vendor_has_key(cfg, cfg.stt)
         and _key_vendor(cfg.provider) == "deepseek"
         and _vendor_has_key(cfg, cfg.provider)
     ):

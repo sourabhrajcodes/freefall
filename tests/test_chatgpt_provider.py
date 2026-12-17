@@ -31,9 +31,10 @@ from freefall.types import Frame
 STUB = Path(__file__).with_name("codex_stub.py")
 MSGS = [Message("system", "SYSTEM PROMPT"), Message("user", "Task: open a new Safari tab")]
 FRAME = Frame(b"\xff\xd8jpeg", 64, 40, 0.0)
-# Trusting a Codex rests on POSIX owners and mode bits; on Windows none is
-# trusted (test_doctor_without_posix_ownership_checks), and the stub runs by shebang.
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="no Codex is trusted on Windows yet")
+# Captured before the autouse fixture replaces it for every test.
+_REAL_STORE_CODEX = chatgpt._store_codex
+# The stub uses a POSIX shebang. Windows trusts only the verified Store package.
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX executable stub")
 
 
 @pytest.fixture(autouse=True)
@@ -41,6 +42,7 @@ def _ignore_real_codex_install(monkeypatch):
     """Tests pass a fake home. Keep the real system install folders (such as
     /opt/homebrew/bin) out of the search, or a machine that has Codex
     installed finds it and tests that expect "not found" fail."""
+    monkeypatch.setattr(chatgpt, "_store_codex", lambda: None)
     real = chatgpt._candidate_dirs
     monkeypatch.setattr(chatgpt, "_candidate_dirs", lambda home: [d for d in real(home) if d.startswith(str(home))])
 
@@ -51,7 +53,7 @@ def codex(tmp_path, monkeypatch):
     Codex a trimmed environment, so the stub's settings travel in a file the
     wrapper loads, not in environment variables."""
     if sys.platform == "win32":
-        pytest.skip("no Codex is trusted on Windows yet")
+        pytest.skip("requires a POSIX executable stub")
     exe = tmp_path / "bin" / "codex"
     exe.parent.mkdir()
     settings = tmp_path / "stub-settings.json"
@@ -118,8 +120,87 @@ def unexpected_status(_):
     pytest.fail("doctor must not probe Codex login status")
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Store discovery")
+def test_store_codex_only(monkeypatch, tmp_path):
+    exe = str(tmp_path / "codex.exe")
+    monkeypatch.setattr(chatgpt, "_store_codex", lambda: exe)
+    assert chatgpt.find_codex(env={}) == exe
+    assert chatgpt.find_codex(env={"FREEFALL_CODEX_BIN": "codex.exe"}) is None
+    assert chatgpt.find_codex(env={"FREEFALL_CODEX_BIN": exe}) == exe
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Store discovery")
+def test_store_codex_explicit_path_is_stripped(monkeypatch, tmp_path):
+    exe = str(tmp_path / "codex.exe")
+    monkeypatch.setattr(chatgpt, "_store_codex", lambda: exe)
+    assert chatgpt.find_codex(SimpleNamespace(codex_bin=f"  {exe}  "), env={}) == exe
+    assert chatgpt.find_codex(SimpleNamespace(codex_bin="   "), env={}) == exe
+    assert chatgpt.find_codex(env={"FREEFALL_CODEX_BIN": "   "}) == exe
+
+
+def test_store_codex_caches_success_only(monkeypatch):
+    exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_2p2nqsd0c76g0\app\resources\codex.exe"
+    monkeypatch.setattr(chatgpt, "_store_codex", _REAL_STORE_CODEX)
+    monkeypatch.setattr(chatgpt, "_STORE_CODEX_CACHE", None, raising=False)
+    calls = []
+
+    def fake():
+        calls.append(1)
+        return exe
+
+    monkeypatch.setattr(chatgpt, "_store_codex_uncached", fake)
+    assert chatgpt._store_codex() == exe
+    assert chatgpt._store_codex() == exe
+    assert len(calls) == 1
+
+
+def test_store_codex_does_not_cache_failure(monkeypatch):
+    exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_2p2nqsd0c76g0\app\resources\codex.exe"
+    monkeypatch.setattr(chatgpt, "_store_codex", _REAL_STORE_CODEX)
+    monkeypatch.setattr(chatgpt, "_STORE_CODEX_CACHE", None, raising=False)
+    results = [None, exe]
+    calls = []
+
+    def fake():
+        calls.append(1)
+        return results.pop(0)
+
+    monkeypatch.setattr(chatgpt, "_store_codex_uncached", fake)
+    assert chatgpt._store_codex() is None
+    assert chatgpt._store_codex() == exe
+    assert chatgpt._store_codex() == exe
+    assert len(calls) == 2
+    assert chatgpt._STORE_CODEX_CACHE == exe
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows environment")
+def test_child_env_windows_keeps_required_vars_and_never_raises_without_systemroot(monkeypatch):
+    codex = r"C:\Program Files\WindowsApps\OpenAI.Codex_2p2nqsd0c76g0\app\resources\codex.exe"
+    directory = os.path.dirname(codex)
+    env = {
+        "PATH": r"C:\Windows\System32",
+        "SYSTEMROOT": r"C:\Windows",
+        "USERPROFILE": r"C:\Users\test",
+        "LOCALAPPDATA": r"C:\Users\test\AppData\Local",
+        "OPENAI_API_KEY": "sk-test-not-for-codex-0000",
+    }
+    out = chatgpt.child_env(codex, env=env)
+    assert out["PATH"].startswith(directory + os.pathsep)
+    assert out["PATH"].split(os.pathsep) == [directory, os.path.join(r"C:\Windows", "System32")]
+    assert out["SYSTEMROOT"] == r"C:\Windows"
+    assert out["USERPROFILE"] == r"C:\Users\test"
+    assert out["LOCALAPPDATA"] == r"C:\Users\test\AppData\Local"
+    assert "OPENAI_API_KEY" not in out
+    # Missing SYSTEMROOT anywhere must not raise KeyError.
+    monkeypatch.delenv("SYSTEMROOT", raising=False)
+    minimal = chatgpt.child_env(codex, env={"PATH": r"C:\Windows\System32", "USERPROFILE": r"C:\Users\test"})
+    assert minimal["PATH"].startswith(directory + os.pathsep)
+    assert os.path.join(r"C:\Windows", "System32") in minimal["PATH"]
+    assert minimal["USERPROFILE"] == r"C:\Users\test"
+
+
 def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
-    """Windows has no getuid. Neither discovery nor an explicit path can establish trust."""
+    """Without a Store package or POSIX ownership checks, reject unverified executables."""
     exe = make_exe(tmp_path / "bin/codex")
     monkeypatch.delattr(os, "getuid", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -137,7 +218,7 @@ def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
     assert selected_line == line
     assert fix and "Choose another provider" in fix and "could not find" not in fix
     assert chatgpt_plan_check(Config(provider="chatgpt:"), status=unexpected_status) == (line, fix)
-    with pytest.raises(ProviderError, match="ownership"):
+    with pytest.raises(ProviderError, match="Microsoft Store" if sys.platform == "win32" else "ownership"):
         collect(get_provider("codex:", cfg))
 
 

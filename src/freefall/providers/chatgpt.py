@@ -9,9 +9,12 @@ What Freefall does and does not do here:
 - It finds `codex` in the usual install folders, then absolute PATH folders
   (never empty, relative or current-folder entries), or takes an absolute
   `codex_bin` / FREEFALL_CODEX_BIN. The file and its folder must be owned by
-  root or the user and not writable by others. It never installs or downloads
-  it, and every Codex command runs with that one path, a trimmed environment
-  (no API keys) and the home or an empty folder as working folder.
+  root or the user and not writable by others. On Windows, only the registered
+  Microsoft Store Codex package is trusted: the usual folders and PATH are not
+  searched, and an explicit `codex_bin` / FREEFALL_CODEX_BIN is accepted only
+  when it names that package's executable. It never installs or downloads it,
+  and every Codex command runs with that one path, a trimmed environment (no
+  API keys) and the home or an empty folder as working folder.
 - It never reads, copies or forwards the user's Codex credentials. It only
   runs the CLI, which signs in by itself; sign-in state comes from the
   protocol's `account/read` (account type and plan, no token) or from
@@ -54,8 +57,8 @@ MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
 
 TOOL_DESCRIPTION = (
-    "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
-    'Freefall grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
+    "Hand Freefall the next command lines to run on the user's computer. Each string is one command in the "
+    'Freefall grammar from your instructions (for example: press tab, click 412 230, type "hello", '
     'done "summary"). Freefall checks every line with its safety gate before anything happens.'
 )
 TOOL_SPEC: dict[str, Any] = {
@@ -122,7 +125,8 @@ _V2_APPROVALS = {"item/commandExecution/requestApproval", "item/fileChange/reque
 SIGN_IN_HINT = "Run `codex login` in Terminal and choose Sign in with ChatGPT."
 INSTALL_HINT = (
     "Freefall could not find a trusted Codex CLI. Install it yourself (see developers.openai.com/codex), "
-    "run `codex login`, or set codex_bin / FREEFALL_CODEX_BIN to its absolute path."
+    "run `codex login`, or set codex_bin / FREEFALL_CODEX_BIN to its absolute path "
+    "(on Windows, install Codex from the Microsoft Store instead)."
 )
 
 
@@ -150,7 +154,7 @@ def _candidate_dirs(home: Path) -> list[str]:
 
 
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
+    """No POSIX ownership checks on this platform, so an arbitrary CLI cannot be trusted."""
     if not hasattr(os, "getuid"):
         return (
             "Freefall could not find a trusted Codex CLI because file ownership checks "
@@ -204,6 +208,55 @@ def _path_dirs(env: dict[str, str]) -> list[str]:
     return out
 
 
+_STORE_CODEX_CACHE: str | None = None
+
+
+def _store_codex() -> str | None:
+    """Resolve only the registered Microsoft Store package for OpenAI Codex.
+
+    A successful path is cached for the life of the process; failures are not
+    cached, so installing Codex and retrying works."""
+    global _STORE_CODEX_CACHE
+    if _STORE_CODEX_CACHE is not None:
+        return _STORE_CODEX_CACHE
+    found = _store_codex_uncached()
+    if found is not None:
+        _STORE_CODEX_CACHE = found
+    return found
+
+
+def _store_codex_uncached() -> str | None:
+    """Ask Windows for the registered Microsoft Store package for OpenAI Codex."""
+    import ctypes
+
+    system = ctypes.create_unicode_buffer(32768)
+    if not ctypes.windll.kernel32.GetSystemDirectoryW(system, len(system)):
+        return None
+    powershell = Path(system.value) / "WindowsPowerShell/v1.0/powershell.exe"
+    script = (
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        "Get-AppxPackage -Name OpenAI.Codex | Where-Object {"
+        "$_.PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' -and "
+        "$_.SignatureKind -eq 'Store' -and $_.Status -eq 'Ok' "
+        "} | Select-Object -ExpandProperty InstallLocation"
+    )
+    try:
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, timeout=15, check=True, creationflags=subprocess.CREATE_NO_WINDOW,
+            cwd=system.value, env={"SystemRoot": str(Path(system.value).parent), "PATH": system.value},
+        )
+        root = result.stdout.decode("utf-8-sig").strip()
+        if not root or not Path(root).is_absolute() or len(root.splitlines()) != 1:
+            return None
+        path = Path(root) / "app/resources/codex.exe"
+        if path.is_file() and path.resolve(strict=True) == path:
+            return str(path)
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
     """Absolute path to the user's Codex CLI, or None. Looks only; never installs.
 
@@ -211,8 +264,19 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
     a trusted executable, and nothing else is tried. Otherwise the usual install
     folders come first, then absolute PATH folders (empty, relative and
     current-folder entries are skipped). Every candidate must pass
-    `trusted_executable`. Callers keep the returned path and use it for every
-    Codex command they run."""
+    `trusted_executable`. On Windows only the registered Microsoft Store Codex
+    package is trusted: the usual folders and PATH are not searched, and an
+    explicit `codex_bin` / FREEFALL_CODEX_BIN is accepted only when it names
+    that same path. Callers keep the returned path and use it for every Codex
+    command they run."""
+    if os.name == "nt":
+        store = _store_codex()
+        explicit = (
+            getattr(config, "codex_bin", "") or (os.environ if env is None else env).get("FREEFALL_CODEX_BIN") or ""
+        ).strip()
+        if explicit and (not store or Path(explicit) != Path(store)):
+            return None
+        return store
     if ownership_issue():
         return None
     env = os.environ if env is None else env
@@ -257,11 +321,20 @@ _ENV_KEEP = {
 
 
 def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
-    """A trimmed environment for Codex. PATH holds only trusted folders: where
-    `codex` was found, where it really lives (an npm install runs
-    `#!/usr/bin/env node`), the usual install folders and the system ones."""
+    """A trimmed environment for Codex. On Windows, PATH holds only the folder
+    `codex` was found in and System32, plus the Windows variables Codex needs.
+    Elsewhere PATH holds only trusted folders: where `codex` was found, where
+    it really lives (an npm install runs `#!/usr/bin/env node`), the usual
+    install folders and the system ones."""
     env = os.environ if env is None else env
     out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    if os.name == "nt":
+        for k in ("SYSTEMROOT", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "PROGRAMDATA", "PROGRAMFILES"):
+            if k in env:
+                out[k] = env[k]
+        sysroot = out.get("SYSTEMROOT") or os.environ.get("SYSTEMROOT", r"C:\Windows")
+        out["PATH"] = os.pathsep.join([os.path.dirname(codex), os.path.join(sysroot, "System32")])
+        return out
     folders = [
         os.path.dirname(codex),
         os.path.dirname(os.path.realpath(codex)),
@@ -287,6 +360,7 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
             timeout=timeout,
             stdin=subprocess.DEVNULL,
             env=child_env(argv[0]),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             cwd=str(Path.home()),
         )
     except (OSError, subprocess.SubprocessError):
@@ -452,6 +526,7 @@ class ProcessTransport(Transport):
                 *self.argv,
                 cwd=self.cwd,
                 env=self.env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -728,6 +803,11 @@ class ChatGPTProvider:
     def _launch(self) -> list[str]:
         if self._argv is None:
             if not self.codex_bin:
+                if os.name == "nt":
+                    raise ProviderError(
+                        "Freefall could not find a trusted Codex CLI. Install OpenAI Codex from the "
+                        "Microsoft Store and sign in with ChatGPT."
+                    )
                 raise ProviderError(ownership_issue() or INSTALL_HINT)
             self._argv = launch_argv(self.codex_bin)
         return self._argv
@@ -737,7 +817,7 @@ class ChatGPTProvider:
         if self.workdir:
             Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
         client = await shared_client(argv, self.workdir, self._factory)
-        if not client.account:
+        if not client.account or (os.name == "nt" and client.account.get("type") != "chatgpt"):
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
         return client
 
