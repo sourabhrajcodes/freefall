@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::protocol::{BrainEvent, Mode};
 use freefall_client_core::safety::ConfirmPolicy;
 use freefall_client_core::session::{Client, ClientConfig};
 use freefall_client_core::transport::WsTransport;
@@ -26,11 +26,11 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, BitBlt,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
     CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
-    DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W,
-    HBRUSH, HDC, HFONT, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MoveToEx,
-    NULL_BRUSH, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, Rectangle, SRCCOPY, ScreenToClient, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, ValidateRect,
+    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject,
+    GetTextExtentPoint32W, HBRUSH, HDC, HFONT, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, MoveToEx, NULL_BRUSH, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, Rectangle, SRCCOPY,
+    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, ValidateRect,
 };
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -879,6 +879,10 @@ fn worker(
     let mut brain: Option<Brain> = None;
     let mut client: Option<Client<WsTransport>> = None;
     let mut active = false;
+    // The brain has actually begun the queued request (a non-terminal task
+    // update or a Thinking/Working label). A fresh session emits `Listening`
+    // before it reads the request, which must not end the pre-created card.
+    let mut task_started = false;
     // The window in front when the person last asked, and the app the session works in.
     let mut front: Option<isize> = None;
     let mut bound: Option<TargetBinding> = None;
@@ -1016,6 +1020,7 @@ fn worker(
                 }
                 if !start(&mut client, &mut brain, &mut bound) {
                     active = false;
+                    task_started = false;
                     ui(ToUi::Idle);
                     continue;
                 }
@@ -1027,13 +1032,14 @@ fn worker(
                         c.send_text(&text)
                     };
                     match send() {
-                        Ok(()) => (active, last_frame) = (true, Instant::now()),
+                        Ok(()) => (active, task_started, last_frame) = (true, false, Instant::now()),
                         Err(e) => {
                             ui(ToUi::Line(e));
                             if let Some(mut c) = client.take() {
                                 c.release_input();
                             }
                             active = false;
+                            task_started = false;
                             ui(ToUi::Connected(false));
                             ui(ToUi::Idle);
                         }
@@ -1047,6 +1053,7 @@ fn worker(
                 }
                 if !start(&mut client, &mut brain, &mut bound) {
                     active = false;
+                    task_started = false;
                     ui(ToUi::Idle);
                     continue;
                 }
@@ -1064,13 +1071,14 @@ fn worker(
                         c.end_audio(pointer)
                     };
                     match send() {
-                        Ok(()) => (active, last_frame) = (true, Instant::now()),
+                        Ok(()) => (active, task_started, last_frame) = (true, false, Instant::now()),
                         Err(e) => {
                             ui(ToUi::Line(format!("Error: {e}")));
                             if let Some(mut c) = client.take() {
                                 c.release_input();
                             }
                             active = false;
+                            task_started = false;
                             ui(ToUi::Connected(false));
                             ui(ToUi::Idle);
                         }
@@ -1084,6 +1092,7 @@ fn worker(
                     c.release_input();
                 }
                 active = false;
+                task_started = false;
                 ui(ToUi::Connected(false));
                 ui(ToUi::Idle);
                 ui(ToUi::StopProcessed);
@@ -1095,6 +1104,7 @@ fn worker(
                     c.release_input();
                 }
                 active = false;
+                task_started = false;
                 ui(ToUi::Connected(false));
                 ui(ToUi::Idle);
             }
@@ -1105,6 +1115,7 @@ fn worker(
                 }
                 brain = None; // Reload both models and any updated credentials.
                 active = false;
+                task_started = false;
                 ui(ToUi::Connected(false));
                 ui(ToUi::Idle);
             }
@@ -1148,6 +1159,7 @@ fn worker(
                 c.release_input();
             }
             active = false;
+            task_started = false;
             ui(ToUi::Connected(false));
             continue;
         }
@@ -1157,12 +1169,31 @@ fn worker(
             ui(ToUi::Idle);
             client = None;
             active = false;
+            task_started = false;
             continue;
         }
         match step {
             Ok(Some(event)) => {
-                if app::task_ended(&event) {
-                    active = false; // frames only while a task runs
+                let ended = app::task_ended(&event);
+                let began = app::task_began(&event);
+                let idle = app::idle_label(&event);
+                let working = app::working_label(&event);
+                let error = matches!(event, BrainEvent::Error(_));
+                if idle && !task_started {
+                    // A fresh session emits Listening before it reads the queued
+                    // request, and a finished task is followed by Listening again:
+                    // neither may stop the pre-created card, halt frames or clear
+                    // the Done/Error companion.
+                    continue;
+                }
+                if began || working {
+                    task_started = true;
+                    active = true;
+                    last_frame = Instant::now();
+                }
+                if ended || idle || error {
+                    active = false;
+                    task_started = false;
                     ui(ToUi::Idle);
                 }
                 if let Some(u) = app::describe(&event) {
@@ -1176,6 +1207,7 @@ fn worker(
                 ui(ToUi::Idle);
                 client = None;
                 active = false;
+                task_started = false;
                 continue;
             }
         }
@@ -1400,13 +1432,16 @@ fn answer_consent(ui: &mut Ui, allow: bool) {
     match (allow, prompt.action) {
         (true, ConsentAction::SendTask(text)) => {
             record_disclosure(ui);
+            set_status(ui, "Waiting for you");
             send_task(ui, text);
         }
         (true, ConsentAction::SendVoice(pcm, pointer)) => {
             record_disclosure(ui);
+            set_status(ui, "Transcribing");
             send_voice_request(ui, pcm, pointer);
         }
         (true, ConsentAction::SaveDrive) => {
+            set_status(ui, "Waiting for you");
             do_save_from_window(ui, true);
         }
         (false, ConsentAction::SendTask(_)) => {
@@ -1419,6 +1454,7 @@ fn answer_consent(ui: &mut Ui, allow: bool) {
             let _ = ui.voice.send(None);
         }
         (false, ConsentAction::SaveDrive) => {
+            set_status(ui, "Waiting for you");
             ui.drive_checked = false;
             // SAFETY: our own button.
             unsafe {
@@ -3004,9 +3040,14 @@ fn drain_worker(ui: &mut Ui) {
             ToUi::Idle => {
                 // The task is over (done, stopped, Paused/Listening, error or
                 // Stop): end the card so its timer stops and Stop turns muted,
-                // and clear every transient overlay.
+                // and clear every transient overlay. Keep an Error companion
+                // visible for its timeout (the brain follows a failed call with
+                // task.updated stopped, which must not wipe the explanation).
                 ui.point = None;
-                clear_companion(ui);
+                let keep_error = matches!(&ui.companion, Some((state, _, _)) if state == "Error");
+                if !keep_error {
+                    clear_companion(ui);
+                }
                 ui.awaiting_transcript = false;
                 ui.card.stop(Instant::now());
                 card_changed(ui);
@@ -3058,7 +3099,14 @@ fn end_line(ui: &mut Ui, l: &str, note: bool) {
         if l.starts_with("Stopped") {
             let _ = ui.voice.send(None);
         }
-        clear_companion(ui);
+        // A "Stopped: <title>" that follows a model error is the brain closing
+        // the failed task: leave the Error companion (and its timeout) showing.
+        let keep_error = l.starts_with("Stopped:")
+            && !l.contains("Esc pressed twice")
+            && matches!(&ui.companion, Some((state, _, _)) if state == "Error");
+        if !keep_error {
+            clear_companion(ui);
+        }
     }
 }
 
@@ -3307,6 +3355,28 @@ fn text_wrap(dc: HDC, s: &str, r: [i32; 4], color: COLORREF, font: HFONT) {
     }
 }
 
+/// Height in physical pixels of `s` wrapped to `width_px` (used to keep the
+/// newest card notes visible instead of clipping them off the bottom).
+fn text_wrap_height(dc: HDC, s: &str, width_px: i32, font: HFONT) -> i32 {
+    if s.is_empty() {
+        return 0;
+    }
+    // SAFETY: our own paint DC; the font is owned by Fonts and only selected here.
+    unsafe {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: width_px.max(1),
+            bottom: 0,
+        };
+        let mut w: Vec<u16> = s.encode_utf16().collect();
+        let prev = SelectObject(dc, font.into());
+        let _ = DrawTextW(dc, &mut w, &mut rc, DRAW_TEXT_FORMAT(TXT_WRAP | DT_CALCRECT.0));
+        SelectObject(dc, prev);
+        rc.bottom - rc.top
+    }
+}
+
 fn stock_fonts() -> Fonts {
     let f = stock_font();
     Fonts {
@@ -3513,7 +3583,30 @@ fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, info: &CardInfo<'_>
             CARD_R[1] + CARD_R[3] - 10
         };
         if top < bottom - 12 {
-            let notes = card.notes.join("\n");
+            // Notes are oldest-first; when they overflow the available height,
+            // drop the oldest ones with a leading ellipsis so the latest reply
+            // or error stays visible.
+            let w_px = (382.0 * ui_scale()).round().max(1.0) as i32;
+            let avail_px = ((bottom - top) as f32 * ui_scale()).round().max(1.0) as i32;
+            let build = |start: usize| -> String {
+                let mut t = card.notes[start..].join("\n");
+                if start > 0 {
+                    t = format!("… {t}");
+                }
+                t
+            };
+            let mut start = card.notes.len();
+            while start > 0 {
+                if text_wrap_height(dc, &build(start - 1), w_px, fonts.small) <= avail_px {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if start == card.notes.len() {
+                start = card.notes.len() - 1;
+            }
+            let notes = build(start);
             text_wrap(dc, &notes, [29, top, 382, bottom - top], C_SUB, fonts.small);
         }
     }

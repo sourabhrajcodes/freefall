@@ -515,6 +515,24 @@ pub fn task_ended(event: &BrainEvent) -> bool {
     }
 }
 
+/// The brain began working on the queued request: a non-terminal task update.
+pub fn task_began(event: &BrainEvent) -> bool {
+    matches!(event, BrainEvent::TaskUpdated(t) if !matches!(t.state.as_str(), "done" | "stopped"))
+}
+
+/// A "Paused" / "Listening" label: the brain went idle. A fresh session emits
+/// `Listening` before it reads the queued request, so callers must only treat
+/// this as a task end after [`task_began`] or [`working_label`] said the task
+/// actually started.
+pub fn idle_label(event: &BrainEvent) -> bool {
+    matches!(event, BrainEvent::Label(l) if matches!(l.label.as_str(), "Paused" | "Listening"))
+}
+
+/// A "Thinking" / "Working" label: the brain is (or resumed) working.
+pub fn working_label(event: &BrainEvent) -> bool {
+    matches!(event, BrainEvent::Label(l) if matches!(l.label.as_str(), "Thinking" | "Working"))
+}
+
 /// At most how many characters of typed or said text a step shows.
 const STEP_TEXT_CHARS: usize = 40;
 /// At most how many notes a card keeps (the newest).
@@ -1183,6 +1201,23 @@ mod tests {
             detail: None
         })));
         assert!(!task_ended(&label), "Thinking is still working");
+        // A new task is only ended by an idle label after it actually began.
+        assert!(task_began(&task("running")) && task_began(&task("active")));
+        assert!(!task_began(&task("done")) && !task_began(&task("stopped")));
+        let idle = BrainEvent::Label(LabelUpdated {
+            label: "Listening".into(),
+            detail: None,
+        });
+        let paused = BrainEvent::Label(LabelUpdated {
+            label: "Paused".into(),
+            detail: None,
+        });
+        let working = BrainEvent::Label(LabelUpdated {
+            label: "Working".into(),
+            detail: None,
+        });
+        assert!(idle_label(&idle) && idle_label(&paused) && !idle_label(&label));
+        assert!(working_label(&label) && working_label(&working) && !working_label(&idle));
     }
 
     #[test]
