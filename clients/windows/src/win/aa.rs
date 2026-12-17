@@ -45,6 +45,11 @@ fn check(s: i32) -> Status {
     if s == 0 { Ok(()) } else { Err(s) }
 }
 
+/// A finite, strictly positive length (NaN and infinities are rejected).
+fn positive(x: f32) -> bool {
+    x.is_finite() && x > 0.0
+}
+
 /// Keeps GDI+ alive; Drop shuts it down.
 #[must_use = "Keep this guard alive until all painting has stopped"]
 pub struct GdiPlus(usize);
@@ -165,6 +170,374 @@ pub unsafe fn circle_aa(dc: HDC, cx: i32, cy: i32, r: i32, fill_rgb: u32) -> Sta
         paint(dc, fill_rgb, None, |p| {
             check(GdipAddPathEllipse(p, cx as f32 - r, cy as f32 - r, 2.0 * r, 2.0 * r))
         })
+    }
+}
+
+// ------------------------------------------------- antialiased HDC primitives
+// Same GDI+ flat FFI as above, for ordinary paint DCs (popover icons, pills).
+
+/// Opens an antialiased GDI+ Graphics on `dc` in pixel units; `None` for a null HDC.
+unsafe fn graphics_aa(dc: HDC) -> Result<Option<Owned>, i32> {
+    unsafe {
+        if dc.0.is_null() {
+            return Ok(None);
+        }
+        let mut ptr = null_mut();
+        check(GdipCreateFromHDC(dc.0, &mut ptr))?;
+        let g = Owned(ptr, GdipDeleteGraphics);
+        check(GdipSetPageUnit(g.0, PIXEL))?;
+        check(GdipSetSmoothingMode(g.0, 4))?; // AntiAlias
+        check(GdipSetPixelOffsetMode(g.0, 4))?; // Half: pixel centres at n + 0.5
+        Ok(Some(g))
+    }
+}
+
+fn path_new() -> Result<Owned, i32> {
+    let mut ptr = null_mut();
+    unsafe { check(GdipCreatePath(0, &mut ptr))? };
+    Ok(Owned(ptr, GdipDeletePath))
+}
+
+fn brush_new(argb: u32) -> Result<Owned, i32> {
+    let mut ptr = null_mut();
+    unsafe { check(GdipCreateSolidFill(argb, &mut ptr))? };
+    Ok(Owned(ptr, GdipDeleteBrush))
+}
+
+fn pen_new(argb: u32, width: f32) -> Result<Owned, i32> {
+    let mut ptr = null_mut();
+    unsafe { check(GdipCreatePen1(argb, width, PIXEL, &mut ptr))? };
+    Ok(Owned(ptr, GdipDeletePen))
+}
+
+/// A closed rounded-rectangle path; radius is clamped to half the smaller side.
+fn round_path_owned(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Result<Owned, i32> {
+    let path = path_new()?;
+    let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
+    let d = 2.0 * r;
+    if d <= 0.0 {
+        unsafe { check(GdipAddPathRectangle(path.0, x, y, w, h))? };
+    } else {
+        let (right, bottom) = (x + w - d, y + h - d);
+        for (a, b, angle) in [
+            (x, y, 180.0),
+            (right, y, 270.0),
+            (right, bottom, 0.0),
+            (x, bottom, 90.0),
+        ] {
+            unsafe { check(GdipAddPathArc(path.0, a, b, d, d, angle, 90.0))? };
+        }
+        unsafe { check(GdipClosePathFigure(path.0))? };
+    }
+    Ok(path)
+}
+
+/// 48-point ellipse rotated by `angle_deg` (clockwise on screen), as a filled path.
+fn petal_path(cx: f32, cy: f32, rx: f32, ry: f32, angle_deg: f32) -> Result<Owned, i32> {
+    let a = angle_deg.to_radians();
+    let (sin, cos) = (a.sin(), a.cos());
+    const N: usize = 48;
+    let mut pts = [PointF { x: 0.0, y: 0.0 }; N];
+    for (i, pt) in pts.iter_mut().enumerate() {
+        let t = i as f32 * std::f32::consts::TAU / N as f32;
+        let (x, y) = (rx * t.cos(), ry * t.sin());
+        *pt = PointF {
+            x: cx + x * cos - y * sin,
+            y: cy + x * sin + y * cos,
+        };
+    }
+    let path = path_new()?;
+    unsafe { check(GdipAddPathPolygon(path.0, pts.as_ptr(), N as i32))? };
+    Ok(path)
+}
+
+unsafe fn stroke_circle_g(g: P, cx: f32, cy: f32, r: f32, width: f32, argb: u32) -> Status {
+    unsafe {
+        let pen = pen_new(argb, width)?;
+        check(GdipDrawEllipse(g, pen.0, cx - r, cy - r, 2.0 * r, 2.0 * r))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn line_g(g: P, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, argb: u32, round: bool) -> Status {
+    unsafe {
+        let pen = pen_new(argb, width)?;
+        let cap = if round { 2 } else { 0 }; // LineCapRound / LineCapFlat
+        check(GdipSetPenStartCap(pen.0, cap))?;
+        check(GdipSetPenEndCap(pen.0, cap))?;
+        check(GdipDrawLine(g, pen.0, x1, y1, x2, y2))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn arc_g(
+    g: P,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    start_deg: f32,
+    sweep_deg: f32,
+    width: f32,
+    argb: u32,
+    round: bool,
+) -> Status {
+    unsafe {
+        let path = path_new()?;
+        let d = 2.0 * r;
+        check(GdipAddPathArc(path.0, cx - r, cy - r, d, d, start_deg, sweep_deg))?;
+        let pen = pen_new(argb, width)?;
+        if round {
+            check(GdipSetPenStartCap(pen.0, 2))?;
+            check(GdipSetPenEndCap(pen.0, 2))?;
+        }
+        check(GdipDrawPath(g, pen.0, path.0))
+    }
+}
+
+/// A rounded rectangle filled with an ARGB colour (alpha blends over the DC).
+///
+/// # Safety
+/// A live startup guard must exist and `dc` must be a valid, exclusive HDC.
+pub unsafe fn rr_alpha_aa(dc: HDC, x: f32, y: f32, w: f32, h: f32, radius: f32, argb: u32) -> Status {
+    if !positive(w) || !positive(h) {
+        return Ok(());
+    }
+    unsafe {
+        let Some(g) = graphics_aa(dc)? else {
+            return Ok(());
+        };
+        let path = round_path_owned(x, y, w, h, radius)?;
+        let brush = brush_new(argb)?;
+        check(GdipFillPath(g.0, brush.0, path.0))
+    }
+}
+
+/// An antialiased circle outline in ARGB.
+///
+/// # Safety
+/// A live startup guard must exist and `dc` must be a valid, exclusive HDC.
+pub unsafe fn stroke_circle_aa(dc: HDC, cx: f32, cy: f32, r: f32, width: f32, argb: u32) -> Status {
+    if !positive(r) || !positive(width) {
+        return Ok(());
+    }
+    unsafe {
+        let Some(g) = graphics_aa(dc)? else {
+            return Ok(());
+        };
+        stroke_circle_g(g.0, cx, cy, r, width, argb)
+    }
+}
+
+/// A thick antialiased line in ARGB; round caps when `round`, flat otherwise.
+///
+/// # Safety
+/// A live startup guard must exist and `dc` must be a valid, exclusive HDC.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn line_aa(dc: HDC, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, argb: u32, round: bool) -> Status {
+    if !positive(width) {
+        return Ok(());
+    }
+    unsafe {
+        let Some(g) = graphics_aa(dc)? else {
+            return Ok(());
+        };
+        line_g(g.0, x1, y1, x2, y2, width, argb, round)
+    }
+}
+
+/// An open antialiased polyline in ARGB (check marks, etc.).
+///
+/// # Safety
+/// A live startup guard must exist and `dc` must be a valid, exclusive HDC.
+pub unsafe fn polyline_aa(dc: HDC, pts: &[(f32, f32)], width: f32, argb: u32, round: bool) -> Status {
+    if pts.len() < 2 || !positive(width) {
+        return Ok(());
+    }
+    unsafe {
+        let Some(g) = graphics_aa(dc)? else {
+            return Ok(());
+        };
+        let path = path_new()?;
+        for seg in pts.windows(2) {
+            check(GdipAddPathLine(path.0, seg[0].0, seg[0].1, seg[1].0, seg[1].1))?;
+        }
+        let pen = pen_new(argb, width)?;
+        if round {
+            check(GdipSetPenStartCap(pen.0, 2))?;
+            check(GdipSetPenEndCap(pen.0, 2))?;
+            check(GdipSetPenLineJoin(pen.0, 2))?; // LineJoinRound
+        }
+        check(GdipDrawPath(g.0, pen.0, path.0))
+    }
+}
+
+/// An antialiased circular arc stroke in ARGB; degrees, clockwise on screen.
+///
+/// # Safety
+/// A live startup guard must exist and `dc` must be a valid, exclusive HDC.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn arc_aa(
+    dc: HDC,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    start_deg: f32,
+    sweep_deg: f32,
+    width: f32,
+    argb: u32,
+    round: bool,
+) -> Status {
+    if !positive(r) || !positive(width) || sweep_deg == 0.0 {
+        return Ok(());
+    }
+    unsafe {
+        let Some(g) = graphics_aa(dc)? else {
+            return Ok(());
+        };
+        arc_g(g.0, cx, cy, r, start_deg, sweep_deg, width, argb, round)
+    }
+}
+
+/// A thin outline settings gear in `rgb` (opaque): outer ring, hub ring, 8 teeth.
+///
+/// # Safety
+/// A live startup guard must exist and `dc` must be a valid, exclusive HDC.
+pub unsafe fn gear_aa(dc: HDC, cx: i32, cy: i32, radius: i32, rgb: u32) -> Status {
+    if radius <= 0 {
+        return Ok(());
+    }
+    let rad = radius as f32;
+    let (fx, fy) = (cx as f32, cy as f32);
+    let color = argb(rgb);
+    let outer_w = (rad * 0.20).clamp(1.6, 2.1);
+    let inner_w = (rad * 0.13).clamp(1.1, 1.5);
+    let tooth_w = (rad * 0.20).clamp(1.7, 2.2);
+    unsafe {
+        let Some(g) = graphics_aa(dc)? else {
+            return Ok(());
+        };
+        stroke_circle_g(g.0, fx, fy, rad * 0.58, outer_w, color)?;
+        stroke_circle_g(g.0, fx, fy, rad * 0.22, inner_w, color)?;
+        let (inner, outer) = (rad * 0.56, rad * 1.03);
+        for i in 0..8 {
+            let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+            line_g(
+                g.0,
+                fx + inner * cos,
+                fy + inner * sin,
+                fx + outer * cos,
+                fy + outer * sin,
+                tooth_w,
+                color,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// A filled microphone glyph `h` px tall in `rgb` (opaque): capsule, U holder,
+/// stem and base.
+///
+/// # Safety
+/// A live startup guard must exist and `dc` must be a valid, exclusive HDC.
+pub unsafe fn mic_aa(dc: HDC, cx: f32, cy: f32, h: f32, rgb: u32) -> Status {
+    if !positive(h) {
+        return Ok(());
+    }
+    let color = argb(rgb);
+    let sw = (h * 0.11).max(1.0);
+    let cw = h * 0.42;
+    let (arc_y, arc_r) = (cy - h * 0.02, h * 0.33);
+    unsafe {
+        let Some(g) = graphics_aa(dc)? else {
+            return Ok(());
+        };
+        let body = round_path_owned(cx - cw * 0.5, cy - h * 0.5, cw, h * 0.58, cw * 0.5)?;
+        let brush = brush_new(color)?;
+        check(GdipFillPath(g.0, brush.0, body.0))?;
+        arc_g(g.0, cx, arc_y, arc_r, 0.0, 180.0, sw, color, true)?;
+        line_g(g.0, cx, arc_y + arc_r, cx, cy + h * 0.48, sw, color, true)?;
+        line_g(
+            g.0,
+            cx - h * 0.25,
+            cy + h * 0.5,
+            cx + h * 0.25,
+            cy + h * 0.5,
+            sw,
+            color,
+            true,
+        )?;
+        Ok(())
+    }
+}
+
+/// The Freefall leaf on an HDC: opaque teardrop in `fill_rgb`, no outline, plus
+/// an optional tilted highlight in `shine_rgb` at alpha 0x66 (`0` = none).
+///
+/// # Safety
+/// A live startup guard must exist and `dc` must be a valid, exclusive HDC.
+pub unsafe fn leaf_aa(dc: HDC, cx: i32, cy: i32, size: i32, fill_rgb: u32, shine_rgb: u32) -> Status {
+    if size <= 0 {
+        return Ok(());
+    }
+    let s = size as f32;
+    let (ox, oy) = (cx as f32 - s * 0.5, cy as f32 - s * 0.5);
+    let px = |u: f32| ox + u * s;
+    let py = |v: f32| oy + v * s;
+    let (lcx, lcy, lr) = (px(0.5844), py(0.5584), 0.3855 * s);
+    let t0 = (-25.0_f32).to_radians();
+    let a_end = 168.0_f32.to_radians();
+    let (tx, ty) = (px(0.012), py(0.012));
+    let (ex, ey) = (lcx + lr * t0.cos(), lcy + lr * t0.sin());
+    let handle = 0.27 * s;
+    unsafe {
+        let Some(g) = graphics_aa(dc)? else {
+            return Ok(());
+        };
+        let path = path_new()?;
+        check(GdipAddPathBezier(
+            path.0,
+            tx,
+            ty,
+            px(0.315),
+            py(0.095),
+            ex + handle * t0.sin(),
+            ey - handle * t0.cos(),
+            ex,
+            ey,
+        ))?;
+        check(GdipAddPathArc(
+            path.0,
+            lcx - lr,
+            lcy - lr,
+            2.0 * lr,
+            2.0 * lr,
+            -25.0,
+            193.0,
+        ))?;
+        check(GdipAddPathLine(
+            path.0,
+            lcx + lr * a_end.cos(),
+            lcy + lr * a_end.sin(),
+            tx,
+            ty,
+        ))?;
+        check(GdipClosePathFigure(path.0))?;
+        let brush = brush_new(argb(fill_rgb))?;
+        check(GdipFillPath(g.0, brush.0, path.0))?;
+        if shine_rgb != 0 {
+            let petal = petal_path(
+                cx as f32 - 0.069 * s,
+                cy as f32 - 0.065 * s,
+                0.162 * s,
+                0.114 * s,
+                -40.0,
+            )?;
+            let shine = brush_new(0x6600_0000 | (shine_rgb & 0x00ff_ffff))?;
+            check(GdipFillPath(g.0, shine.0, petal.0))?;
+        }
+        Ok(())
     }
 }
 

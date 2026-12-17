@@ -6,10 +6,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::lines::{self, Line};
 use freefall_client_core::plan::Mapping;
-use freefall_client_core::protocol::{BrainEvent, Mode};
+use freefall_client_core::protocol::{BrainEvent, ClockReport, Mode};
+use freefall_client_core::session::StepEvent;
 
 pub const BRAIN_URL: &str = "ws://127.0.0.1:8765/v1/session";
 pub const BRAIN_PORT: u16 = 8765;
@@ -21,6 +23,14 @@ pub const CHATGPT_MODEL: &str = "chatgpt:gpt-6.1-terra";
 pub const COUNTDOWN_S: f64 = 3.0;
 /// Where saved keys live in Windows Credential Manager: `Freefall:<ENV NAME>`.
 pub const CREDENTIAL_PREFIX: &str = "Freefall:";
+
+/// A task update for the task card: its id, state and title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskUpdate {
+    pub task_id: String,
+    pub state: String,
+    pub title: String,
+}
 
 /// Worker thread -> window.
 #[derive(Debug)]
@@ -39,7 +49,15 @@ pub enum ToUi {
         /// Monotonic deadline of the countdown.
         until: std::time::Instant,
         reply: Sender<bool>,
+        /// The command this confirmation is for, when known.
+        cmd_id: Option<String>,
     },
+    /// A task was created, changed state or finished.
+    Task(TaskUpdate),
+    /// One command of the running task started or finished.
+    Step(freefall_client_core::session::StepEvent),
+    /// Latency of one command, in milliseconds per stage.
+    Clock(freefall_client_core::protocol::ClockReport),
     /// The task ended: hide the companion.
     Idle,
     /// The Stop request was processed.
@@ -340,12 +358,28 @@ pub fn describe(event: &BrainEvent) -> Option<ToUi> {
         BrainEvent::Label(l) => Some(ToUi::Status(l.label.clone())),
         BrainEvent::Say(s) => Some(ToUi::Say(s.text.clone())),
         BrainEvent::Error(e) => Some(ToUi::Line(format!("Error: {}", e.message))),
-        BrainEvent::TaskUpdated(t) => match t.state.as_str() {
-            "done" => Some(ToUi::Line(format!("Done: {}", t.title))),
-            "stopped" => Some(ToUi::Line(format!("Stopped: {}", t.title))),
-            _ => None,
-        },
+        BrainEvent::TaskUpdated(t) => Some(ToUi::Task(TaskUpdate {
+            task_id: task_id_string(&t.task_id),
+            state: t.state.clone(),
+            title: t.title.clone(),
+        })),
+        BrainEvent::Clock(c) => Some(ToUi::Clock(c.clone())),
+        BrainEvent::Commands(_) => None,
         _ => None,
+    }
+}
+
+/// A task id as text: the brain sends a number or a string. Values print as
+/// JSON (`"x"` for a string, `12` for a number), so string quotes are stripped;
+/// this needs no direct serde_json dependency in this crate.
+pub fn task_id_string(id: &impl std::fmt::Display) -> String {
+    let s = id.to_string();
+    if let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+        inner.to_string()
+    } else if s == "null" {
+        String::new()
+    } else {
+        s
     }
 }
 
@@ -356,6 +390,426 @@ pub fn task_ended(event: &BrainEvent) -> bool {
         BrainEvent::TaskUpdated(t) => matches!(t.state.as_str(), "done" | "stopped"),
         BrainEvent::Label(l) => matches!(l.label.as_str(), "Paused" | "Listening"),
         _ => false,
+    }
+}
+
+/// At most how many characters of typed or said text a step shows.
+const STEP_TEXT_CHARS: usize = 40;
+/// At most how many notes a card keeps (the newest).
+const MAX_NOTES: usize = 8;
+
+fn shorten(text: &str) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(STEP_TEXT_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// The argument after a line's verb, with one pair of matching quotes removed.
+fn line_tail(line: &str) -> &str {
+    let line = line.trim();
+    let end = line
+        .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+        .unwrap_or(line.len());
+    let tail = line[end..].trim();
+    let tail = tail.strip_prefix(':').unwrap_or(tail).trim();
+    if tail.chars().count() >= 2 {
+        let quote = tail.chars().next().unwrap_or('"');
+        if matches!(quote, '"' | '\'')
+            && let Some(inner) = tail.strip_prefix(quote).and_then(|s| s.strip_suffix(quote))
+        {
+            return inner;
+        }
+    }
+    tail
+}
+
+/// Plain words for a command line ("click 712 116" -> "Clicked"), as the
+/// macOS app's `Step.words`. An unparsable line is shown trimmed as written.
+pub fn step_words(line: &str) -> String {
+    let raw = line.trim();
+    match lines::parse(line) {
+        Ok(Line::Type { text }) => format!("Typed \"{}\"", shorten(&text)),
+        Ok(Line::TypeElement { text, .. }) => format!("Typed \"{}\"", shorten(&text)),
+        Ok(Line::Click { .. }) => "Clicked".into(),
+        Ok(Line::Double { .. }) => "Double-clicked".into(),
+        Ok(Line::Drag { .. }) => "Dragged".into(),
+        Ok(Line::Scroll { .. }) => "Scrolled".into(),
+        Ok(Line::Move { .. }) => "Moved".into(),
+        Ok(Line::Press { keys }) => format!("Pressed {}", keys.join("+")),
+        Ok(Line::Hold { key }) => format!("Held {key}"),
+        Ok(Line::Release { key }) if key == "all" => "Released all".into(),
+        Ok(Line::Release { key }) => format!("Released {key}"),
+        Ok(Line::Wait { ms }) => format!("Waited {ms} ms"),
+        Ok(Line::PressElement { .. }) => "Pressed".into(),
+        Ok(Line::FocusElement { .. }) => "Focused".into(),
+        Ok(Line::Open { target }) => format!("Opened {target}"),
+        Ok(Line::Ink { hint }) if hint.trim().is_empty() => "Drew".into(),
+        Ok(Line::Ink { hint }) => hint,
+        Ok(Line::NoInput { verb }) => match verb.as_str() {
+            "say" => {
+                let text = line_tail(line);
+                if text.is_empty() {
+                    "Said".into()
+                } else {
+                    format!("Said \"{}\"", shorten(text))
+                }
+            }
+            "inspect" => "Looked closer".into(),
+            "done" => {
+                let text = line_tail(line);
+                if text.is_empty() {
+                    "Done".into()
+                } else {
+                    text.to_string()
+                }
+            }
+            _ => raw.to_string(),
+        },
+        Err(_) => raw.to_string(),
+    }
+}
+
+/// One step of the running task on the task card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepStatus {
+    Done,
+    Active,
+    Waiting,
+    Todo,
+    Failed,
+}
+
+/// One row of the task card: a command the task ran or waits on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardStep {
+    pub id: String,
+    pub line: String,
+    pub text: String,
+    pub status: StepStatus,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub seconds: Option<f64>,
+    pub wait_seconds: Option<u64>,
+    pub wait_until: Option<std::time::Instant>,
+}
+
+/// The task card: title, state, elapsed time, steps and notes, built from the
+/// brain's task updates, step events, clock reports and confirmations. Pure and
+/// unit-testable; times are passed in.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CardModel {
+    pub title: String,
+    pub state: String,
+    pub task_id: Option<String>,
+    pub started: Option<std::time::Instant>,
+    pub ended: Option<std::time::Instant>,
+    pub steps: Vec<CardStep>,
+    pub notes: Vec<String>,
+}
+
+fn wait_left(until: Instant, now: Instant) -> u64 {
+    until.saturating_duration_since(now).as_secs_f64().ceil() as u64
+}
+
+fn clean_summary(summary: &str) -> &str {
+    let s = summary.trim();
+    if s.ends_with(')')
+        && let Some(i) = s.rfind(" (held:")
+    {
+        return s[..i].trim_end();
+    }
+    s
+}
+
+impl CardModel {
+    /// A task update: an active task starts a fresh card when its id differs
+    /// from the current one or when the previous one ended; done and stopped
+    /// keep the steps and notes and record when the task ended.
+    pub fn apply_task(&mut self, t: &TaskUpdate, now: Instant) {
+        match t.state.as_str() {
+            "active" => {
+                let same = self.task_id.as_deref() == Some(t.task_id.as_str());
+                let fresh = !same || matches!(self.state.as_str(), "done" | "stopped");
+                if fresh {
+                    self.steps.clear();
+                    self.notes.clear();
+                    self.task_id = Some(t.task_id.clone());
+                    self.started = Some(now);
+                    self.ended = None;
+                } else if self.started.is_none() {
+                    self.started = Some(now);
+                    self.ended = None;
+                }
+                self.title = t.title.clone();
+                self.state = t.state.clone();
+            }
+            "done" | "stopped" => {
+                self.state = t.state.clone();
+                self.title = t.title.clone();
+                self.ended = Some(now);
+                if self.task_id.is_none() {
+                    self.task_id = Some(t.task_id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A command is about to run: reuse its row (a waiting one, say) or add it.
+    pub fn apply_step_start(&mut self, ev: &StepEvent) {
+        let text = step_words(&ev.line);
+        if let Some(s) = self.steps.iter_mut().find(|s| s.id == ev.cmd_id) {
+            s.line = ev.line.clone();
+            s.text = text;
+            s.status = StepStatus::Active;
+            s.ok = true;
+            s.error = None;
+            s.seconds = None;
+            s.wait_seconds = None;
+            s.wait_until = None;
+            return;
+        }
+        self.steps.push(CardStep {
+            id: ev.cmd_id.clone(),
+            line: ev.line.clone(),
+            text,
+            status: StepStatus::Active,
+            ok: true,
+            error: None,
+            seconds: None,
+            wait_seconds: None,
+            wait_until: None,
+        });
+    }
+
+    /// A command finished: record its outcome and duration in seconds.
+    pub fn apply_step_done(&mut self, ev: &StepEvent) {
+        let status = if ev.ok { StepStatus::Done } else { StepStatus::Failed };
+        let seconds = (ev.ms > 0.0).then(|| ev.ms / 1000.0);
+        if let Some(s) = self.steps.iter_mut().find(|s| s.id == ev.cmd_id) {
+            s.ok = ev.ok;
+            s.error = ev.error.clone();
+            s.status = status;
+            if let Some(secs) = seconds {
+                s.seconds = Some(secs);
+            }
+            s.wait_seconds = None;
+            s.wait_until = None;
+            return;
+        }
+        self.steps.push(CardStep {
+            id: ev.cmd_id.clone(),
+            line: ev.line.clone(),
+            text: step_words(&ev.line),
+            status,
+            ok: ev.ok,
+            error: ev.error.clone(),
+            seconds,
+            wait_seconds: None,
+            wait_until: None,
+        });
+    }
+
+    /// The brain's stage clocks for a command: their sum, when positive, is
+    /// the step's duration (a clock report with no timings keeps the wall-clock
+    /// seconds already recorded).
+    pub fn apply_clock(&mut self, c: &ClockReport) {
+        let Some(s) = self.steps.iter_mut().find(|s| s.id == c.cmd_id) else {
+            return;
+        };
+        let sum: f64 = [c.obs, c.net, c.inf, c.disp, c.app, c.fb].into_iter().flatten().sum();
+        if sum > 0.0 {
+            s.seconds = Some(sum / 1000.0);
+        }
+    }
+
+    /// A confirmation is waiting on the person: show a waiting row (reusing
+    /// the command's row when it exists) counting down to `until`.
+    pub fn apply_waiting(&mut self, cmd_id: Option<&str>, summary: &str, until: Instant, now: Instant) {
+        let cleaned = clean_summary(summary);
+        let id = match cmd_id {
+            Some(id) => id.to_string(),
+            None => format!("confirm:{cleaned}"),
+        };
+        let wait_seconds = wait_left(until, now);
+        if let Some(s) = self.steps.iter_mut().find(|s| s.id == id) {
+            s.status = StepStatus::Waiting;
+            s.text = cleaned.to_string();
+            s.ok = true;
+            s.error = None;
+            s.wait_seconds = Some(wait_seconds);
+            s.wait_until = Some(until);
+            return;
+        }
+        self.steps.push(CardStep {
+            id,
+            line: cleaned.to_string(),
+            text: cleaned.to_string(),
+            status: StepStatus::Waiting,
+            ok: true,
+            error: None,
+            seconds: None,
+            wait_seconds: Some(wait_seconds),
+            wait_until: Some(until),
+        });
+    }
+
+    /// The person answered: an approved wait becomes the active step, a
+    /// declined one fails as not confirmed.
+    pub fn apply_confirm_result(&mut self, approved: bool) {
+        for s in &mut self.steps {
+            if s.status != StepStatus::Waiting {
+                continue;
+            }
+            s.wait_seconds = None;
+            s.wait_until = None;
+            if approved {
+                s.status = StepStatus::Active;
+            } else {
+                s.status = StepStatus::Failed;
+                s.ok = false;
+                s.error = Some("Not confirmed".into());
+            }
+        }
+    }
+
+    /// Refresh the countdown of every waiting step; an expired one stays at 0
+    /// until the confirmation's outcome arrives.
+    pub fn tick(&mut self, now: Instant) {
+        for s in &mut self.steps {
+            if s.status == StepStatus::Waiting
+                && let Some(until) = s.wait_until
+            {
+                s.wait_seconds = Some(wait_left(until, now));
+            }
+        }
+    }
+
+    /// A reply from the brain becomes a note on the card.
+    pub fn apply_say(&mut self, text: &str) {
+        self.apply_note(text);
+    }
+
+    /// Add a note, keeping only the newest few.
+    pub fn apply_note(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        self.notes.push(line.to_string());
+        let overflow = self.notes.len().saturating_sub(MAX_NOTES);
+        if overflow > 0 {
+            self.notes.drain(..overflow);
+        }
+    }
+
+    /// Listening or Paused ends the running step: anything unfinished becomes
+    /// a todo step again. Other labels do not touch the steps.
+    pub fn apply_label(&mut self, label: &str) {
+        if matches!(label, "Listening" | "Paused") {
+            self.finish_unfinished();
+        }
+    }
+
+    /// Active and waiting steps are left as todo steps: the task was
+    /// interrupted or its outcome is unknown.
+    pub fn finish_unfinished(&mut self) {
+        for s in &mut self.steps {
+            if matches!(s.status, StepStatus::Active | StepStatus::Waiting) {
+                s.status = StepStatus::Todo;
+                s.wait_seconds = None;
+                s.wait_until = None;
+            }
+        }
+    }
+
+    /// Nothing on the card yet: no title, notes or steps.
+    pub fn is_empty(&self) -> bool {
+        self.title.is_empty() && self.notes.is_empty() && self.steps.is_empty()
+    }
+
+    /// The task is still running.
+    pub fn is_active(&self) -> bool {
+        self.state == "active"
+    }
+
+    /// The task's running time as "M:SS", up to `ended` or `now`.
+    pub fn elapsed_text(&self, now: Instant) -> String {
+        let Some(started) = self.started else {
+            return "0:00".into();
+        };
+        let end = self.ended.unwrap_or(now);
+        let secs = end.saturating_duration_since(started).as_secs();
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+
+    pub fn has_steps(&self) -> bool {
+        !self.steps.is_empty()
+    }
+
+    /// The README example: "Search for Jev", started 6 s ago, three finished
+    /// steps, "Press Search" waiting 3 s and "Check the results" still todo.
+    pub fn demo(now: Instant) -> CardModel {
+        let started = now.checked_sub(Duration::from_secs(6)).unwrap_or(now);
+        let wait_until = now.checked_add(Duration::from_secs(3)).unwrap_or(now);
+        let step = |id: &str, line: &str, text: &str, status: StepStatus, seconds: Option<f64>| CardStep {
+            id: id.into(),
+            line: line.into(),
+            text: text.into(),
+            status,
+            ok: true,
+            error: None,
+            seconds,
+            wait_seconds: None,
+            wait_until: None,
+        };
+        CardModel {
+            title: "Search for Jev".into(),
+            state: "active".into(),
+            task_id: Some("demo".into()),
+            started: Some(started),
+            ended: None,
+            notes: Vec::new(),
+            steps: vec![
+                step(
+                    "c1",
+                    r#"say "search for Jev""#,
+                    r#"Heard "search for Jev""#,
+                    StepStatus::Done,
+                    Some(0.9),
+                ),
+                step(
+                    "c2",
+                    "click 712 116",
+                    "Clicked the search field",
+                    StepStatus::Done,
+                    Some(1.1),
+                ),
+                step("c3", r#"type "Jev""#, r#"Typed "Jev""#, StepStatus::Done, Some(0.8)),
+                CardStep {
+                    id: "c4".into(),
+                    line: "click 852 116".into(),
+                    text: "Press Search".into(),
+                    status: StepStatus::Waiting,
+                    ok: true,
+                    error: None,
+                    seconds: None,
+                    wait_seconds: Some(3),
+                    wait_until: Some(wait_until),
+                },
+                step(
+                    "c5",
+                    r#"done "Check the results""#,
+                    "Check the results",
+                    StepStatus::Todo,
+                    None,
+                ),
+            ],
+        }
     }
 }
 
@@ -459,7 +913,8 @@ pub fn mode_name(m: Mode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefall_client_core::protocol::{ErrorEvent, LabelUpdated, Say, TaskUpdated};
+    use freefall_client_core::protocol::{Commands, ErrorEvent, LabelUpdated, Say, TaskUpdated};
+    use freefall_client_core::session::StepPhase;
 
     #[test]
     fn compatible_servers_do_not_reuse_provider_consent() {
@@ -493,8 +948,17 @@ mod tests {
                 title: "Search".into(),
             })
         };
-        assert!(matches!(describe(&task("done")), Some(ToUi::Line(s)) if s == "Done: Search"));
-        assert!(describe(&task("running")).is_none());
+        let done = describe(&task("done")).unwrap();
+        match done {
+            ToUi::Task(t) => {
+                assert_eq!(t.task_id, "1");
+                assert_eq!(t.state, "done");
+                assert_eq!(t.title, "Search");
+            }
+            other => panic!("{other:?}"),
+        }
+        let running = describe(&task("running")).unwrap();
+        assert!(matches!(running, ToUi::Task(t) if t.state == "running" && t.title == "Search"));
         assert!(task_ended(&task("done")) && task_ended(&task("stopped")));
         assert!(!task_ended(&task("running")));
         assert!(task_ended(&BrainEvent::Label(LabelUpdated {
@@ -726,5 +1190,423 @@ mod tests {
         // installed copy next to, but FREEFALL_PYTHON still works.
         let bare = Path::new("freefall-app.exe");
         assert_eq!(brain_python(bare, &env, &exists), Some((dev, false)));
+    }
+
+    fn clock(cmd_id: &str) -> ClockReport {
+        ClockReport {
+            cmd_id: cmd_id.into(),
+            obs: None,
+            net: None,
+            inf: None,
+            line: None,
+            disp: None,
+            app: None,
+            fb: None,
+        }
+    }
+
+    fn step_event(cmd_id: &str, line: &str, phase: StepPhase, ok: bool, error: Option<&str>, ms: f64) -> StepEvent {
+        StepEvent {
+            cmd_id: cmd_id.into(),
+            line: line.into(),
+            phase,
+            ok,
+            error: error.map(str::to_string),
+            ms,
+        }
+    }
+
+    fn task_update(id: &str, state: &str, title: &str) -> TaskUpdate {
+        TaskUpdate {
+            task_id: id.into(),
+            state: state.into(),
+            title: title.into(),
+        }
+    }
+
+    #[test]
+    fn step_words_turns_lines_into_plain_words() {
+        assert_eq!(step_words(r#"type "Jev""#), r#"Typed "Jev""#);
+        assert_eq!(step_words(r#"type #2 "Jev""#), r#"Typed "Jev""#);
+        let long = format!("type \"{}\"", "a".repeat(50));
+        assert_eq!(step_words(&long), format!("Typed \"{}…\"", "a".repeat(40)));
+        assert_eq!(step_words("click 712 116"), "Clicked");
+        assert_eq!(step_words("double 1 2"), "Double-clicked");
+        assert_eq!(step_words("drag 1 2 3 4"), "Dragged");
+        assert_eq!(step_words("scroll 0 0 0 3"), "Scrolled");
+        assert_eq!(step_words("move 1 2"), "Moved");
+        assert_eq!(step_words("press cmd+shift+t"), "Pressed cmd+shift+t");
+        assert_eq!(step_words("hold control"), "Held control");
+        assert_eq!(step_words("release all"), "Released all");
+        assert_eq!(step_words("release mouse"), "Released mouse_left");
+        assert_eq!(step_words("wait 250"), "Waited 250 ms");
+        assert_eq!(step_words("press #3"), "Pressed");
+        assert_eq!(step_words("focus #9"), "Focused");
+        assert_eq!(step_words(r#"open "Notepad""#), "Opened Notepad");
+        assert_eq!(step_words("circle 1 2 3"), "circle at (1, 2), radius 3");
+        assert_eq!(step_words(r#"say "search for Jev""#), r#"Said "search for Jev""#);
+        assert_eq!(step_words("say"), "Said");
+        assert_eq!(step_words("inspect"), "Looked closer");
+        assert_eq!(step_words("inspect the menu"), "Looked closer");
+        assert_eq!(step_words(r#"done "Check the results""#), "Check the results");
+        assert_eq!(step_words("done"), "Done");
+        assert_eq!(step_words("note remember this"), "note remember this");
+        assert_eq!(step_words("  not a command  "), "not a command");
+        assert_eq!(step_words(""), "");
+    }
+
+    #[test]
+    fn clock_report_adds_the_stage_times_to_the_right_step() {
+        let now = Instant::now();
+        let mut card = CardModel::demo(now);
+        let mut c = clock("c2");
+        c.obs = Some(100.0);
+        c.net = Some(200.5);
+        c.inf = Some(1000.0);
+        c.line = Some(999.0);
+        c.disp = Some(55.5);
+        c.app = Some(300.0);
+        c.fb = Some(44.0);
+        card.apply_clock(&c);
+        let seconds = |card: &CardModel, id: &str| card.steps.iter().find(|s| s.id == id).unwrap().seconds;
+        assert_eq!(
+            seconds(&card, "c2"),
+            Some(1700.0 / 1000.0),
+            "the six stage clocks sum; line is not a stage"
+        );
+        assert_eq!(seconds(&card, "c1"), Some(0.9), "other steps keep their seconds");
+        card.apply_clock(&clock("c3"));
+        assert_eq!(
+            seconds(&card, "c3"),
+            Some(0.8),
+            "an empty report keeps the wall-clock seconds"
+        );
+        card.apply_clock(&clock("nope"));
+        assert_eq!(card.steps.len(), 5, "an unknown command changes nothing");
+    }
+
+    #[test]
+    fn a_waiting_step_counts_down_to_zero_until_confirmed() {
+        let t0 = Instant::now();
+        let mut card = CardModel::demo(t0);
+        let c4 = |card: &CardModel| card.steps.iter().find(|s| s.id == "c4").unwrap().clone();
+        card.tick(t0);
+        assert_eq!(c4(&card).wait_seconds, Some(3));
+        card.tick(t0 + Duration::from_secs(1));
+        assert_eq!(c4(&card).wait_seconds, Some(2));
+        assert_eq!(c4(&card).status, StepStatus::Waiting);
+        card.tick(t0 + Duration::from_millis(2500));
+        assert_eq!(c4(&card).wait_seconds, Some(1), "2.5 s left rounds up");
+        card.tick(t0 + Duration::from_secs(4));
+        assert_eq!(
+            c4(&card).wait_seconds,
+            Some(0),
+            "expired stays at 0 until the answer arrives"
+        );
+        assert_eq!(c4(&card).status, StepStatus::Waiting);
+
+        let mut fresh = CardModel::default();
+        fresh.apply_waiting(Some("c9"), "Delete the file", t0 + Duration::from_secs(5), t0);
+        let s = &fresh.steps[0];
+        assert_eq!(
+            (s.id.as_str(), s.text.as_str(), s.status, s.wait_seconds),
+            ("c9", "Delete the file", StepStatus::Waiting, Some(5))
+        );
+        assert_eq!(s.wait_until, Some(t0 + Duration::from_secs(5)));
+
+        let mut anon = CardModel::default();
+        anon.apply_waiting(
+            None,
+            "Press Search (held: deleted text)",
+            t0 + Duration::from_secs(3),
+            t0,
+        );
+        assert_eq!(anon.steps[0].id, "confirm:Press Search");
+        assert_eq!(anon.steps[0].text, "Press Search");
+        assert_eq!(anon.steps[0].wait_seconds, Some(3));
+    }
+
+    #[test]
+    fn approving_a_waiting_step_activates_it_until_it_finishes() {
+        let t0 = Instant::now();
+        let mut card = CardModel::demo(t0);
+        card.apply_confirm_result(true);
+        let c4 = card.steps.iter().find(|s| s.id == "c4").unwrap();
+        assert_eq!(c4.status, StepStatus::Active);
+        assert_eq!((c4.wait_seconds, c4.wait_until), (None, None));
+        assert_eq!(c4.text, "Press Search");
+        assert_eq!(card.steps[0].status, StepStatus::Done, "finished steps stay done");
+
+        card.apply_step_done(&step_event(
+            "c4",
+            "click 852 116",
+            StepPhase::Finished,
+            true,
+            None,
+            120.0,
+        ));
+        let c4 = card.steps.iter().find(|s| s.id == "c4").unwrap();
+        assert_eq!(c4.status, StepStatus::Done);
+        assert!(c4.ok && c4.error.is_none());
+        assert_eq!(c4.seconds, Some(0.12));
+        assert_eq!(c4.text, "Press Search", "the waiting summary stays the step's words");
+    }
+
+    #[test]
+    fn declining_a_waiting_step_fails_it() {
+        let t0 = Instant::now();
+        let mut card = CardModel::demo(t0);
+        card.apply_confirm_result(false);
+        let c4 = card.steps.iter().find(|s| s.id == "c4").unwrap();
+        assert_eq!(c4.status, StepStatus::Failed);
+        assert!(!c4.ok);
+        assert_eq!(c4.error.as_deref(), Some("Not confirmed"));
+        assert_eq!((c4.wait_seconds, c4.wait_until), (None, None));
+        assert_eq!(card.steps[0].status, StepStatus::Done, "other steps unchanged");
+    }
+
+    #[test]
+    fn steps_start_reuse_a_waiting_row_and_done_records_the_outcome() {
+        let t0 = Instant::now();
+        let mut card = CardModel::default();
+        card.apply_task(&task_update("1", "active", "Search"), t0);
+        card.apply_waiting(Some("c4"), "Press Search", t0 + Duration::from_secs(3), t0);
+        card.apply_step_start(&step_event("c4", "click 852 116", StepPhase::Started, true, None, 0.0));
+        let c4 = card.steps.iter().find(|s| s.id == "c4").unwrap();
+        assert_eq!(c4.line, "click 852 116");
+        assert_eq!(c4.text, "Clicked");
+        assert_eq!(c4.status, StepStatus::Active);
+        assert_eq!((c4.wait_seconds, c4.wait_until), (None, None));
+        assert_eq!(card.steps.len(), 1, "reused the waiting row");
+
+        // A finished step with no duration keeps whatever the clock report set.
+        card.apply_clock(&ClockReport {
+            obs: Some(200.0),
+            net: Some(50.0),
+            ..clock("c4")
+        });
+        card.apply_step_done(&step_event("c4", "click 852 116", StepPhase::Finished, true, None, 0.0));
+        let c4 = card.steps.iter().find(|s| s.id == "c4").unwrap();
+        assert_eq!(c4.status, StepStatus::Done);
+        assert_eq!(c4.seconds, Some(0.25));
+
+        // A step that fails carries its error.
+        card.apply_step_start(&step_event("c5", "bad", StepPhase::Started, true, None, 0.0));
+        card.apply_step_done(&step_event("c5", "bad", StepPhase::Finished, false, Some("boom"), 40.0));
+        let c5 = card.steps.iter().find(|s| s.id == "c5").unwrap();
+        assert_eq!(c5.status, StepStatus::Failed);
+        assert!(!c5.ok);
+        assert_eq!(c5.error.as_deref(), Some("boom"));
+        assert_eq!(c5.seconds, Some(0.04));
+
+        // A finish without a start still creates its row.
+        card.apply_step_done(&step_event("c6", "press return", StepPhase::Finished, true, None, 10.0));
+        let c6 = card.steps.iter().find(|s| s.id == "c6").unwrap();
+        assert_eq!(c6.status, StepStatus::Done);
+        assert_eq!(c6.text, "Pressed return");
+    }
+
+    #[test]
+    fn listening_or_paused_leaves_unfinished_steps_as_todo() {
+        let t0 = Instant::now();
+        let mut card = CardModel::demo(t0);
+        card.apply_label("Thinking");
+        assert_eq!(card.steps[3].status, StepStatus::Waiting, "other labels change nothing");
+        card.apply_label("Listening");
+        let statuses: Vec<StepStatus> = card.steps.iter().map(|s| s.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                StepStatus::Done,
+                StepStatus::Done,
+                StepStatus::Done,
+                StepStatus::Todo,
+                StepStatus::Todo
+            ]
+        );
+        assert_eq!((card.steps[3].wait_seconds, card.steps[3].wait_until), (None, None));
+
+        let mut other = CardModel::demo(t0);
+        other.apply_step_start(&step_event("c6", "press return", StepPhase::Started, true, None, 0.0));
+        other.apply_label("Paused");
+        assert_eq!(
+            other.steps.iter().find(|s| s.id == "c6").unwrap().status,
+            StepStatus::Todo
+        );
+        assert_eq!(
+            other.steps.iter().find(|s| s.id == "c4").unwrap().status,
+            StepStatus::Todo
+        );
+
+        let mut ending = CardModel::demo(t0);
+        ending.apply_step_start(&step_event("c6", "press return", StepPhase::Started, true, None, 0.0));
+        ending.finish_unfinished();
+        assert_eq!(
+            ending.steps.iter().find(|s| s.id == "c6").unwrap().status,
+            StepStatus::Todo
+        );
+        assert_eq!(
+            ending.steps.iter().find(|s| s.id == "c4").unwrap().status,
+            StepStatus::Todo
+        );
+        assert_eq!(ending.steps[0].status, StepStatus::Done, "finished steps stay done");
+    }
+
+    #[test]
+    fn a_new_active_task_starts_a_fresh_card_and_say_becomes_a_note() {
+        let t0 = Instant::now();
+        let mut card = CardModel::demo(t0);
+        card.apply_say(r#"  Heard "search for Jev"  "#);
+        card.apply_note("  ");
+        card.apply_note("One result.");
+        assert_eq!(card.notes, [r#"Heard "search for Jev""#, "One result."]);
+
+        let active = |id: &str, title: &str| task_update(id, "active", title);
+        card.apply_task(&active("demo", "Search for Jev"), t0 + Duration::from_secs(2));
+        assert_eq!(card.steps.len(), 5, "same active task keeps its steps");
+        assert_eq!(card.title, "Search for Jev");
+        assert_eq!(card.started, Some(t0 - Duration::from_secs(6)), "start time kept");
+
+        card.apply_task(
+            &task_update("demo", "done", "Search for Jev"),
+            t0 + Duration::from_secs(6),
+        );
+        assert_eq!(card.state, "done");
+        assert_eq!(card.ended, Some(t0 + Duration::from_secs(6)));
+        assert_eq!(card.steps.len(), 5, "done keeps steps and notes");
+        assert_eq!(card.notes.len(), 2);
+        assert_eq!(card.elapsed_text(t0 + Duration::from_secs(100)), "0:12");
+        assert!(!card.is_active());
+
+        let t1 = t0 + Duration::from_secs(20);
+        card.apply_task(&task_update("2", "active", "Open Notepad"), t1);
+        assert_eq!(card.task_id.as_deref(), Some("2"));
+        assert_eq!(card.title, "Open Notepad");
+        assert_eq!(card.state, "active");
+        assert_eq!(card.started, Some(t1));
+        assert_eq!(card.ended, None);
+        assert!(
+            card.steps.is_empty() && card.notes.is_empty(),
+            "a new card clears the old task"
+        );
+        assert!(card.is_active() && !card.has_steps());
+
+        // Re-running a finished task id starts fresh too.
+        card.apply_task(&active("new", "Search again"), t1 + Duration::from_secs(1));
+        assert!(card.steps.is_empty());
+        card.apply_task(&task_update("new", "done", "Search again"), t1 + Duration::from_secs(2));
+        card.apply_task(&active("new", "Search again"), t1 + Duration::from_secs(3));
+        assert_eq!(card.started, Some(t1 + Duration::from_secs(3)));
+        assert_eq!(card.ended, None);
+        assert!(card.notes.is_empty(), "notes belong to the old card");
+
+        assert!(CardModel::default().is_empty());
+        assert_eq!(CardModel::default().elapsed_text(t0), "0:00");
+        let mut capped = CardModel::default();
+        for i in 0..10 {
+            capped.apply_note(&format!("note {i}"));
+        }
+        assert_eq!(capped.notes.len(), 8);
+        assert_eq!(capped.notes[0], "note 2", "keeps the newest notes");
+        assert_eq!(capped.notes[7], "note 9");
+    }
+
+    #[test]
+    fn demo_is_the_readme_task_card() {
+        let now = Instant::now();
+        let card = CardModel::demo(now);
+        assert_eq!(card.title, "Search for Jev");
+        assert_eq!(card.state, "active");
+        assert_eq!(card.task_id.as_deref(), Some("demo"));
+        assert_eq!(card.started, Some(now - Duration::from_secs(6)));
+        assert_eq!(card.ended, None);
+        assert!(card.is_active() && card.has_steps() && !card.is_empty());
+        assert_eq!(card.elapsed_text(now), "0:06");
+        assert!(card.notes.is_empty());
+        let ids: Vec<&str> = card.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["c1", "c2", "c3", "c4", "c5"]);
+        let texts: Vec<&str> = card.steps.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                r#"Heard "search for Jev""#,
+                "Clicked the search field",
+                r#"Typed "Jev""#,
+                "Press Search",
+                "Check the results"
+            ]
+        );
+        let statuses: Vec<StepStatus> = card.steps.iter().map(|s| s.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                StepStatus::Done,
+                StepStatus::Done,
+                StepStatus::Done,
+                StepStatus::Waiting,
+                StepStatus::Todo
+            ]
+        );
+        assert_eq!(
+            (card.steps[0].seconds, card.steps[1].seconds, card.steps[2].seconds),
+            (Some(0.9), Some(1.1), Some(0.8))
+        );
+        assert!(card.steps[..3].iter().all(|s| s.ok && s.error.is_none()));
+        let c4 = &card.steps[3];
+        assert_eq!(c4.wait_seconds, Some(3));
+        assert_eq!(c4.wait_until, Some(now + Duration::from_secs(3)));
+        assert_eq!((c4.seconds, c4.ok, c4.error.as_deref()), (None, true, None));
+        let c5 = &card.steps[4];
+        assert_eq!(
+            (c5.seconds, c5.wait_seconds, c5.wait_until, c5.ok),
+            (None, None, None, true)
+        );
+    }
+
+    #[test]
+    fn describe_turns_task_updates_and_clock_reports_into_ui_messages() {
+        let numeric = BrainEvent::TaskUpdated(TaskUpdated {
+            task_id: serde_json::json!(7),
+            state: "active".into(),
+            title: "Search".into(),
+        });
+        match describe(&numeric) {
+            Some(ToUi::Task(t)) => {
+                assert_eq!(
+                    (t.task_id.as_str(), t.state.as_str(), t.title.as_str()),
+                    ("7", "active", "Search")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let named = BrainEvent::TaskUpdated(TaskUpdated {
+            task_id: serde_json::json!("task-a"),
+            state: "done".into(),
+            title: "Done thing".into(),
+        });
+        match describe(&named) {
+            Some(ToUi::Task(t)) => {
+                assert_eq!(
+                    (t.task_id.as_str(), t.state.as_str(), t.title.as_str()),
+                    ("task-a", "done", "Done thing")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let report = ClockReport {
+            obs: Some(12.0),
+            ..clock("c3")
+        };
+        match describe(&BrainEvent::Clock(report.clone())) {
+            Some(ToUi::Clock(c)) => assert_eq!(c, report),
+            other => panic!("{other:?}"),
+        }
+        let commands = BrainEvent::Commands(Commands {
+            cmds: Vec::new(),
+            frame_seq: None,
+        });
+        assert!(describe(&commands).is_none());
+        assert_eq!(task_id_string(&serde_json::json!(12)), "12");
+        assert_eq!(task_id_string(&serde_json::json!("x")), "x");
     }
 }

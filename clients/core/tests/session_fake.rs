@@ -10,6 +10,7 @@ use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
+use freefall_client_core::session::{StepEvent, StepPhase};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use freefall_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
@@ -1187,4 +1188,50 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     );
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
+}
+
+#[test]
+fn step_observer_reports_started_and_finished_commands() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    let seen = Rc::new(RefCell::new(Vec::<StepEvent>::new()));
+    let log = seen.clone();
+    c.set_step_observer(Box::new(move |ev| log.borrow_mut().push(ev)));
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "ok1", "line": "click 640 360", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "bad1", "line": "click 640 360", "frame_seq": 99, "mode": "dry-run"}
+        ]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[1]["error"], json!("no_frame_mapping"));
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    let (s1, f1, s2, f2) = (&seen[0], &seen[1], &seen[2], &seen[3]);
+    assert_eq!(
+        (s1.phase, s1.cmd_id.as_str(), s1.line.as_str(), s1.ms),
+        (StepPhase::Started, "ok1", "click 640 360", 0.0),
+        "{s1:?}"
+    );
+    assert_eq!(f1.phase, StepPhase::Finished, "{f1:?}");
+    assert_eq!((f1.cmd_id.as_str(), f1.line.as_str()), ("ok1", "click 640 360"));
+    assert!(f1.ok && f1.error.is_none(), "{f1:?}");
+    assert!(f1.ms >= 0.0, "{f1:?}");
+    assert_eq!(
+        (s2.phase, s2.cmd_id.as_str(), s2.line.as_str()),
+        (StepPhase::Started, "bad1", "click 640 360"),
+        "{s2:?}"
+    );
+    assert_eq!(f2.phase, StepPhase::Finished, "{f2:?}");
+    assert_eq!((f2.cmd_id.as_str(), f2.line.as_str()), ("bad1", "click 640 360"));
+    assert!(!f2.ok, "{f2:?}");
+    assert_eq!(f2.error.as_deref(), Some("no_frame_mapping"));
+    assert!(f2.ms >= 0.0, "{f2:?}");
+    assert!(h.posted.borrow().is_empty());
 }

@@ -26,11 +26,11 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, BitBlt,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
     CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC, HFONT, InvalidateRect, LineTo,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MoveToEx, NULL_BRUSH, OPAQUE, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_SOLID, Rectangle, SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    TRANSPARENT, ValidateRect,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
+    DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W,
+    HBRUSH, HDC, HFONT, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MoveToEx,
+    NULL_BRUSH, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, Rectangle, SRCCOPY, ScreenToClient, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, ValidateRect,
 };
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -97,39 +97,62 @@ const ID_HINT: i32 = 132; // placeholder over the empty ask field
 // one orange accent (#FF6B3D). Values are physical pixels (the window is per
 // monitor DPI aware; 440 px here is about the README's 368 pt popover).
 const C_BG: COLORREF = COLORREF(0x00FFFFFF); // #FFFFFF
-const C_CARD: COLORREF = COLORREF(0x00F4F2F2); // #F2F2F4
-const C_FIELD: COLORREF = COLORREF(0x00F4F2F2); // #F2F2F4
-const C_HIST: COLORREF = COLORREF(0x00F4F2F2); // #F2F2F4
-const C_TRACK: COLORREF = COLORREF(0x00F1EFEF); // #EFEFF1
-const C_BORDER: COLORREF = COLORREF(0x00DDD8D8); // #D8D8DD
-const C_HAIR: COLORREF = COLORREF(0x00EEECEC); // #ECECEE
-const C_HOVER: COLORREF = COLORREF(0x00F7F5F5); // #F5F5F7
+const C_CARD: COLORREF = COLORREF(0x00F5F3F2); // #F2F3F5 (sunken card and track)
+const C_FIELD: COLORREF = COLORREF(0x00F5F3F2); // #F2F3F5
+const C_HIST: COLORREF = COLORREF(0x00F5F3F2); // #F2F3F5
+const C_TRACK: COLORREF = COLORREF(0x00F5F3F2); // #F2F3F5
+const C_BORDER: COLORREF = COLORREF(0x00E4E1E0); // #E0E1E4 control outline (pill, keycap, Stop)
+const C_FIELD_BORDER: COLORREF = COLORREF(0x00EAE8E7); // #E7E8EA ask field outline
+const C_HAIR: COLORREF = COLORREF(0x00D2D1D1); // #D1D1D2 divider
+const C_CONNECTOR: COLORREF = COLORREF(0x00D2D0CF); // #CFD0D2 step connector
+const C_HOVER: COLORREF = COLORREF(0x00F5F3F2); // #F2F3F5
 const C_PRESS: COLORREF = COLORREF(0x00E6E3E3); // #E3E3E6
 const C_SEL: COLORREF = COLORREF(0x00FFFFFF); // white
-const C_TEXT: COLORREF = COLORREF(0x001E1C1C); // #1C1C1E
-const C_SUB: COLORREF = COLORREF(0x003C3A3A); // #3A3A3C secondary body text
-const C_CHIP: COLORREF = COLORREF(0x00585454); // #545458 unselected mode labels
-const C_MUTED: COLORREF = COLORREF(0x00736E6E); // #6E6E73
-const C_ACCENT: COLORREF = COLORREF(0x003D6BFF); // #FF6B3D
-const C_ACCENT_HOVER: COLORREF = COLORREF(0x00597AFF); // #FF7A59
-const C_HIST_TEXT: COLORREF = COLORREF(0x001E1C1C); // #1C1C1E
+const C_TEXT: COLORREF = COLORREF(0x001C1715); // #15171C
+const C_SUB: COLORREF = COLORREF(0x006B605B); // #5B606B secondary body text
+const C_CHIP: COLORREF = COLORREF(0x001C1715); // #15171C unselected mode labels
+const C_MUTED: COLORREF = COLORREF(0x009B918D); // #8D919B captions, timings, todo
+const C_HINT: COLORREF = COLORREF(0x007B7A7A); // #7A7A7B ask placeholder
+const C_ACCENT: COLORREF = COLORREF(0x00436CED); // #ED6C43
+const C_ACCENT_HI: COLORREF = COLORREF(0x005C85EF); // #EF855C leaf highlight
+const C_ACCENT_HOVER: COLORREF = COLORREF(0x00385FD9); // #D95F38 pressed Send
+const C_HIST_TEXT: COLORREF = COLORREF(0x001C1715); // #15171C
 const C_WHITE: COLORREF = COLORREF(0x00FFFFFF);
-const C_GREEN: COLORREF = COLORREF(0x0059C734); // #34C759
-const C_AMBER: COLORREF = COLORREF(0x0023A6F5); // #F5A623
-const C_RED: COLORREF = COLORREF(0x00303BFF); // #FF3B30
+const C_GREEN: COLORREF = COLORREF(0x0071A91F); // #1FA971
+const C_AMBER: COLORREF = COLORREF(0x003AA9E7); // #E7A93A
+const C_RED: COLORREF = COLORREF(0x005D46D1); // #D1465D
+const C_PEACH: COLORREF = COLORREF(0x00E0E3F1); // #F1E3E0 done glyph fill
+const C_RED_SOFT: COLORREF = COLORREF(0x00E0DBED); // #EDDBE0 failed glyph fill (14% red on card)
 const C_TRACK_OFF: COLORREF = COLORREF(0x00D6D3D1); // #D1D3D6
 const TIMER_STATE: usize = 3;
+const TIMER_CARD: usize = 4;
 
 const TXT_L: u32 = DT_LEFT.0 | DT_SINGLELINE.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0 | DT_NOPREFIX.0;
 const TXT_C: u32 = TXT_L | DT_CENTER.0;
+const TXT_R: u32 = TXT_L | DT_RIGHT.0;
+const TXT_WRAP: u32 = DT_LEFT.0 | DT_NOPREFIX.0 | DT_WORDBREAK.0;
 
 #[derive(Clone, Copy)]
 struct Fonts {
+    /// App name: Display 16 / 700.
     title: HFONT,
+    /// Card title and the active/waiting step: Text 16 / 600.
+    heading: HFONT,
+    /// Ask field, step and note body: Text 16 / 400.
     body: HFONT,
+    /// Secondary text: Text 15 / 400.
     small: HFONT,
+    /// Button and selected-segment labels: Text 15 / 600.
+    label: HFONT,
+    /// Header status: Text 13 / 500.
+    status: HFONT,
+    /// Section header "Now": Text 13 / 600.
+    caption: HFONT,
+    /// Small captions: Text 13 / 400.
     tiny: HFONT,
     button: HFONT,
+    /// Timings, keycap and elapsed time: Consolas 14 / 400.
+    mono: HFONT,
     history: HFONT,
 }
 
@@ -157,15 +180,26 @@ impl Fonts {
                 )
             }
         };
+        let text = "Segoe UI Variable Text";
         Fonts {
-            title: mk(21, 700, "Segoe UI Variable Display"),
-            body: mk(17, 400, "Segoe UI Variable Text"),
-            small: mk(15, 400, "Segoe UI Variable Text"),
-            tiny: mk(14, 400, "Segoe UI Variable Text"),
-            button: mk(15, 600, "Segoe UI Variable Text"),
-            history: mk(15, 400, "Segoe UI Variable Text"),
+            title: mk(16, 700, "Segoe UI Variable Display"),
+            heading: mk(16, 600, text),
+            body: mk(16, 400, text),
+            small: mk(15, 400, text),
+            label: mk(15, 600, text),
+            status: mk(13, 500, text),
+            caption: mk(13, 600, text),
+            tiny: mk(13, 400, text),
+            button: mk(15, 600, text),
+            mono: mk(14, 400, "Consolas"),
+            history: mk(15, 400, text),
         }
     }
+}
+
+/// COLORREF (0x00BBGGRR) to 0xAARRGGBB for the GDI+ alpha helpers.
+fn argb(c: COLORREF, alpha: u8) -> u32 {
+    ((alpha as u32) << 24) | rgb(c)
 }
 
 /// Brushes that must outlive a WM_CTLCOLOR* message, made once.
@@ -267,13 +301,17 @@ struct Ui {
     settings_open: bool,
     /// Companion state bubble: (state, label, hide at). Drawn by the overlay window.
     companion: Option<(String, String, Option<Instant>)>,
+    /// The "Now" task card: title, elapsed time, steps and notes.
+    card: app::CardModel,
+    /// Whether the task card's 200 ms timer is running.
+    card_ticking: bool,
+    /// Whether the task card's Stop pill is currently shown.
+    stop_shown: bool,
 }
 
 thread_local! {
     static REPAINT_PENDING: Cell<bool> = const { Cell::new(false) };
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
-    /// True until the first line is written to the history box.
-    static HIST_EMPTY: Cell<bool> = const { Cell::new(true) };
     /// Fonts and the pending confirmation, readable from WM_PAINT even while Ui is borrowed.
     static FONTS: RefCell<Option<Fonts>> = const { RefCell::new(None) };
     static CONFIRM: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
@@ -560,6 +598,7 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                 summary: r.summary.clone(),
                 until,
                 reply: tx,
+                cmd_id: r.cmd_id.clone(),
             });
             answer
                 .recv_timeout(until.saturating_duration_since(Instant::now()))
@@ -572,6 +611,8 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                 None => show(ToUi::Point(at, cmd.line.clone())),
             }
         }));
+        let show_step = ui.clone();
+        c.set_step_observer(Box::new(move |ev| show_step(ToUi::Step(ev))));
         let created = c.start(Duration::from_secs(5))?;
         ui(ToUi::Status(match target {
             Some((_, name)) => format!("Connected to {}; sharing and reading only {name}", created.brain),
@@ -870,8 +911,8 @@ fn talk_start(ui: &mut Ui, mouse: bool) {
     }
     note_front(ui);
     if !mic_held(mouse) {
-        append_history(
-            ui.main,
+        history(
+            ui,
             &format!(
                 "Ready. Hold {} or the mic icon while speaking. Release to send.",
                 ui.talk_keys
@@ -886,13 +927,13 @@ fn talk_start(ui: &mut Ui, mouse: bool) {
     ui.mic_mouse = mouse;
     let stop = Arc::new(AtomicBool::new(false));
     if unsafe { SetTimer(Some(ui.main), TIMER_TALK, 20, None) } == 0 {
-        append_history(ui.main, "Could not monitor the talk keys. Try again.");
+        history(ui, "Could not monitor the talk keys. Try again.");
         return;
     }
     ui.talking = Some(stop.clone());
     let post = ui.post.clone();
     std::thread::spawn(move || post(ToUi::Recorded(id, record(stop))));
-    set_text(ui.main, ID_STATUS, "Listening…");
+    set_status(ui, "Listening…");
     set_companion(ui, "Listening", "Listening".into(), None);
     ui.talk_overlay = true;
     ui.talk_until = None;
@@ -908,7 +949,7 @@ fn talk_poll(ui: &mut Ui) {
     if let Some(stop) = ui.talking.take() {
         ui.released = Some(cursor_point());
         stop.store(true, Ordering::Relaxed);
-        set_text(ui.main, ID_STATUS, "Transcribing");
+        set_status(ui, "Transcribing");
         ui.talk_overlay = true;
         ui.talk_until = Some(Instant::now() + Duration::from_secs(75));
         set_companion(ui, "Thinking", "Transcribing".into(), None);
@@ -931,8 +972,8 @@ fn recorded(ui: &mut Ui, id: u64, result: Result<Vec<u8>, String>) {
         Ok(pcm) => {
             if !confirm_provider(ui) {
                 cancel_talk(ui);
-                set_text(ui.main, ID_STATUS, "Waiting for you");
-                append_history(ui.main, "Voice not sent: disclosure declined.");
+                set_status(ui, "Waiting for you");
+                history(ui, "Voice not sent: disclosure declined.");
                 set_companion(ui, "Error", "Not sent".into(), Some(3.0));
                 return;
             }
@@ -948,8 +989,8 @@ fn recorded(ui: &mut Ui, id: u64, result: Result<Vec<u8>, String>) {
         Err(e) => format!("{e}. Check the Windows microphone settings."),
     };
     cancel_talk(ui);
-    set_text(ui.main, ID_STATUS, "Mic stopped");
-    append_history(ui.main, &error);
+    set_status(ui, "Mic stopped");
+    history(ui, &error);
     set_companion(ui, "Error", "Check mic".into(), Some(4.0));
 }
 
@@ -1029,23 +1070,77 @@ fn get_text(parent: HWND, id: i32) -> String {
     }
 }
 
+/// The status text is stored in a hidden STATIC and painted by the parent
+/// together with its coloured dot; repaint the header when it changes.
+fn set_status(ui: &mut Ui, text: &str) {
+    set_text(ui.main, ID_STATUS, text);
+    // SAFETY: our own window.
+    unsafe {
+        let rc = RECT {
+            left: 150,
+            top: 10,
+            right: 392,
+            bottom: 40,
+        };
+        let _ = InvalidateRect(Some(ui.main), Some(&rc), false);
+    }
+}
+
+/// Append to the hidden history edit control: a plain-text log of the session
+/// (the visible "Now" card is painted from `Ui::card`).
 fn append_history(main: HWND, line: &str) {
     let h = item(main, ID_HISTORY);
     // SAFETY: an edit control of ours; EM_SETSEL to the end then EM_REPLACESEL.
     unsafe {
         let len = GetWindowTextLengthW(h);
-        if len == 0 && HIST_EMPTY.with(|c| c.replace(false)) {
-            // First line: the box was hidden behind the painted empty state.
-            let _ = ShowWindow(h, SW_SHOW);
-            let _ = InvalidateRect(Some(main), None, false);
-        }
         SendMessageW(h, EM_SETSEL, Some(WPARAM(len as usize)), Some(LPARAM(len as isize)));
         let text = wide(&format!("{line}\r\n"));
         SendMessageW(h, EM_REPLACESEL, Some(WPARAM(0)), Some(LPARAM(text.as_ptr() as isize)));
-        // Show the scrollbar only when the lines overflow the ~9 visible rows.
-        let lines = SendMessageW(h, 0x00BA, None, None).0; // EM_GETLINECOUNT
-        let _ = ShowScrollBar(h, SB_VERT, lines > 9);
     }
+}
+
+/// A note for the person: on the task card (painted) and in the hidden log.
+fn history(ui: &mut Ui, line: &str) {
+    ui.card.apply_note(line);
+    append_history(ui.main, line);
+    card_changed(ui);
+}
+
+/// Repaint the task card, and keep its 200 ms timer running only while a task
+/// is active or a step is running or waiting.
+fn card_changed(ui: &mut Ui) {
+    let timed = ui.card.is_active()
+        || ui
+            .card
+            .steps
+            .iter()
+            .any(|s| matches!(s.status, app::StepStatus::Active | app::StepStatus::Waiting));
+    // SAFETY: our own window and timer.
+    unsafe {
+        if timed != ui.card_ticking {
+            ui.card_ticking = timed;
+            if timed {
+                let _ = SetTimer(Some(ui.main), TIMER_CARD, 200, None);
+            } else {
+                let _ = KillTimer(Some(ui.main), TIMER_CARD);
+            }
+        }
+        let stop = item(ui.main, ID_STOP);
+        let want_stop = !ui.card.is_empty() && ui.card.is_active();
+        if !stop.0.is_null() && ui.stop_shown != want_stop {
+            // Only touch the Stop pill when its visibility flips: invalidating it
+            // on every 200 ms card tick made it flicker between background and label.
+            ui.stop_shown = want_stop;
+            let _ = ShowWindow(stop, if ui.stop_shown { SW_SHOWNA } else { SW_HIDE });
+            let _ = InvalidateRect(Some(stop), None, false);
+        }
+        let _ = InvalidateRect(Some(ui.main), None, false);
+    }
+}
+
+fn card_tick(ui: &mut Ui) {
+    ui.card.tick(Instant::now());
+    card_changed(ui);
 }
 
 fn mode_label(m: Mode) -> &'static str {
@@ -1067,7 +1162,7 @@ fn mode_help(m: Mode) -> &'static str {
 }
 
 const WIN_W: i32 = 440;
-const H_COMPACT: i32 = 496;
+const H_COMPACT: i32 = 470;
 const H_SETTINGS: i32 = 756;
 // The glass confirmation window is 440x56 pill + transparent margins for its
 // soft shadow (18 px left/right/top-ish, 20 px below).
@@ -1077,26 +1172,38 @@ const PILL_X: i32 = 18;
 const PILL_Y: i32 = 12;
 const PILL_H: i32 = 56;
 
+/// The four mode cells, as on macOS (Dry-run, Background, Drive, Guide).
+/// Drive is dimmed and inert until "Allow Drive mode" is on.
+const MODE_ORDER: [Mode; 4] = [Mode::DryRun, Mode::Background, Mode::Drive, Mode::Guide];
+
+fn mode_enabled(m: Mode, drive_allowed: bool) -> bool {
+    m != Mode::Drive || drive_allowed
+}
+
 fn create_modes(h: HWND, drive_allowed: bool, fonts: &Fonts) {
-    let modes = app::modes(drive_allowed);
-    let n = modes.len() as i32;
-    if n == 0 {
-        return;
-    }
-    // One segmented control: equal thirds (or quarters with Drive) inside the track.
-    let w = 400 / n;
-    for (i, m) in modes.iter().enumerate() {
-        let x = 20 + i as i32 * w;
-        let width = if i as i32 == n - 1 { 420 - x } else { w };
+    // One segmented control: four equal cells with 2 px gaps inside the track [18..422].
+    let gap = 2;
+    let w = (404 - gap * 3) / 4;
+    for (i, m) in MODE_ORDER.iter().enumerate() {
+        let x = 18 + i as i32 * (w + gap);
+        let width = if i == 3 { 422 - x } else { w };
+        // Enabled cells take focus; the disabled Drive cell is dimmed and ignores clicks.
+        let style = BS_OWNERDRAW as u32
+            | WS_TABSTOP.0
+            | if mode_enabled(*m, drive_allowed) {
+                0
+            } else {
+                WS_DISABLED.0
+            };
         control(
             h,
             w!("BUTTON"),
             mode_label(*m),
-            BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+            style,
             Default::default(),
-            [x, 120, width, 32],
+            [x, 122, width, 30],
             ID_MODE_BASE + i as i32,
-            fonts.button,
+            fonts.label,
         );
     }
 }
@@ -1134,24 +1241,29 @@ fn invalidate_modes(ui: &Ui) {
 
 fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
     let es = (ES_AUTOHSCROLL | ES_LEFT) as u32;
-    // Header: status on the right, before the gear (right aligned).
+    // Header: status on the right, before the gear (right aligned, ends at x 382).
     control(
         h,
         w!("STATIC"),
         "Waiting for you",
         0x0002 | 0x0200 | 0x0080 | 0x4000, // SS_RIGHT | SS_CENTERIMAGE | SS_NOPREFIX | SS_ENDELLIPSIS
         Default::default(),
-        [248, 12, 142, 26],
+        [268, 15, 114, 28],
         ID_STATUS,
-        fonts.small,
+        fonts.status,
     );
+    // The status text and its dot are painted by the parent (paint_main).
+    // SAFETY: our own child static.
+    unsafe {
+        let _ = ShowWindow(item(h, ID_STATUS), SW_HIDE);
+    }
     control(
         h,
         w!("BUTTON"),
         "",
         BS_OWNERDRAW as u32 | WS_TABSTOP.0,
         Default::default(),
-        [398, 12, 28, 28],
+        [394, 14, 28, 30],
         ID_GEAR,
         fonts.button,
     );
@@ -1163,7 +1275,7 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
         "",
         es | WS_TABSTOP.0,
         Default::default(),
-        [60, 68, 238, 24],
+        [68, 65, 232, 30],
         ID_ASK,
         fonts.body,
     );
@@ -1173,7 +1285,7 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
         "Ask Freefall to do something",
         0x0200 | 0x0080, // SS_CENTERIMAGE | SS_NOPREFIX
         Default::default(),
-        [60, 68, 228, 24],
+        [68, 65, 228, 30],
         ID_HINT,
         fonts.body,
     );
@@ -1183,24 +1295,27 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
         "Send  ↵",
         BS_OWNERDRAW as u32 | WS_TABSTOP.0,
         Default::default(),
-        [304, 68, 104, 24],
+        [350, 66, 64, 28],
         ID_SEND,
-        fonts.button,
+        fonts.label,
     );
     unsafe {
         let _ = ShowWindow(item(h, ID_SEND), SW_HIDE);
     }
-    // Stop pill in the task card's title row.
+    // Stop pill in the task card's title row; shown only while the card has content.
     control(
         h,
         w!("BUTTON"),
         "Stop",
         BS_OWNERDRAW as u32 | WS_TABSTOP.0,
         Default::default(),
-        [336, 242, 78, 30],
+        [345, 252, 66, 28],
         ID_STOP,
-        fonts.button,
+        fonts.label,
     );
+    unsafe {
+        let _ = ShowWindow(item(h, ID_STOP), SW_HIDE);
+    }
     // History inside the task card; hidden while empty (the painted empty state shows).
     let hist = control(
         h,
@@ -1371,11 +1486,11 @@ fn toggle_settings(ui: &mut Ui) {
 
 fn save_from_window(ui: &mut Ui) {
     if ui.talking.is_some() || ui.released.is_some() || ui.talk_until.is_some() {
-        append_history(ui.main, "Finish voice input or press Stop before changing models.");
+        history(ui, "Finish voice input or press Stop before changing models.");
         return;
     }
     if ui.checking_chatgpt {
-        append_history(ui.main, "Wait for the ChatGPT connection check before saving.");
+        history(ui, "Wait for the ChatGPT connection check before saving.");
         return;
     }
     let prev_drive = ui.settings.drive_allowed;
@@ -1384,11 +1499,11 @@ fn save_from_window(ui: &mut Ui) {
     let speech = get_text(ui.main, ID_SPEECH).trim().to_string();
     let voice_key = get_text(ui.main, ID_SPEECH_KEY);
     if !app::valid_speech(&speech) {
-        append_history(ui.main, "Choose a speech model or enter a supported provider:model.");
+        history(ui, "Choose a speech model or enter a supported provider:model.");
         return;
     }
     if !voice_key.is_empty() && app::speech_key(&speech).is_none() {
-        append_history(ui.main, "Select a speech API before entering a voice key.");
+        history(ui, "Select a speech API before entering a voice key.");
         return;
     }
     let drive = ui.drive_checked;
@@ -1409,21 +1524,21 @@ fn save_from_window(ui: &mut Ui) {
     }
     if !key.is_empty() {
         let Some(env) = app::key_env(&model) else {
-            append_history(ui.main, "This model needs no key; the key was not saved.");
+            history(ui, "This model needs no key; the key was not saved.");
             return;
         };
         if let Err(e) = write_key(env, &key) {
-            append_history(ui.main, &e);
+            history(ui, &e);
             return;
         }
         set_text(ui.main, ID_KEY, "");
-        append_history(ui.main, &format!("Key saved as {env} in Credential Manager."));
+        history(ui, &format!("Key saved as {env} in Credential Manager."));
     }
     if !voice_key.is_empty()
         && let Some(env) = app::speech_key(&speech)
     {
         if let Err(e) = write_key(&env, &voice_key) {
-            append_history(ui.main, &e);
+            history(ui, &e);
             return;
         }
         set_text(ui.main, ID_SPEECH_KEY, "");
@@ -1453,8 +1568,8 @@ fn save_from_window(ui: &mut Ui) {
         rebuild_modes(ui.main, ui.settings.drive_allowed, &ui.fonts);
     }
     invalidate_modes(ui);
-    append_history(
-        ui.main,
+    history(
+        ui,
         &format!(
             "Saved. Tasks use {}. Speech uses {}.",
             ui.settings.model,
@@ -1482,6 +1597,14 @@ fn on_command(ui: &mut Ui, id: i32, code: u32) {
                 return;
             }
             set_text(ui.main, ID_ASK, "");
+            // Start the card at once; the brain's task update replaces the title.
+            ui.card = app::CardModel {
+                title: text.clone(),
+                state: "active".into(),
+                started: Some(Instant::now()),
+                ..Default::default()
+            };
+            card_changed(ui);
             append_history(ui.main, &format!("> {text}"));
             draw_ink(ui, app::Ink::Clear);
             let _ = ui.worker.send(ToWorker::Target(ui.front));
@@ -1498,11 +1621,14 @@ fn on_command(ui: &mut Ui, id: i32, code: u32) {
         }
         id if (ID_MODE_BASE..ID_MODE_BASE + 4).contains(&id) && code == 0 => {
             if ui.talking.is_some() || ui.released.is_some() || ui.talk_until.is_some() {
-                append_history(ui.main, "Finish voice input or press Stop before changing modes.");
+                history(ui, "Finish voice input or press Stop before changing modes.");
                 return;
             }
             let idx = (id - ID_MODE_BASE) as usize;
-            if let Some(m) = app::modes(ui.settings.drive_allowed).get(idx).copied() {
+            if let Some(m) = MODE_ORDER.get(idx).copied() {
+                if !mode_enabled(m, ui.settings.drive_allowed) {
+                    return;
+                }
                 if ui.settings.mode != m {
                     ui.settings.mode = m;
                     save_settings(&ui.settings);
@@ -1570,9 +1696,15 @@ fn stop_and_expiry_invalidate_confirmation() {
 }
 
 fn answer_confirm(ui: &mut Ui, approved: bool) {
-    if let Some((reply, until, _)) = ui.pending.take() {
-        let _ = reply.send(approved && confirmation_active(ui.stopping, until));
-    }
+    let ok = if let Some((reply, until, _)) = ui.pending.take() {
+        let ok = approved && confirmation_active(ui.stopping, until);
+        let _ = reply.send(ok);
+        ok
+    } else {
+        false
+    };
+    ui.card.apply_confirm_result(ok);
+    card_changed(ui);
     CONFIRM.with(|c| *c.borrow_mut() = None);
     // SAFETY: our own windows.
     unsafe {
@@ -1592,6 +1724,8 @@ fn countdown_tick(ui: &mut Ui) {
     if expired {
         return answer_confirm(ui, false); // as on macOS: no choice, not done
     }
+    ui.card.tick(Instant::now());
+    card_changed(ui);
     let stored = CONFIRM_POS.with(|c| c.get());
     let mut rc = RECT::default();
     // SAFETY: plain query of our own confirmation window.
@@ -1633,6 +1767,8 @@ fn show_confirm(ui: &mut Ui, summary: String, until: Instant, reply: Sender<bool
     // Worker messages are FIFO. Reject queued prompts until Stop is acknowledged.
     if !confirmation_active(ui.stopping, until) {
         let _ = reply.send(false);
+        ui.card.apply_confirm_result(false);
+        card_changed(ui);
         return;
     }
     if let Some((old, _, _)) = ui.pending.take() {
@@ -1746,7 +1882,7 @@ fn companion_tick(ui: &mut Ui) {
         let transcribing = matches!(&ui.companion, Some((_, lb, _)) if lb == "Transcribing");
         if status == "Transcribing" || status == "Listening…" || transcribing {
             clear_companion(ui);
-            set_text(ui.main, ID_STATUS, "Waiting for you");
+            set_status(ui, "Waiting for you");
         }
     }
 }
@@ -1785,7 +1921,7 @@ fn drain_worker(ui: &mut Ui) {
                 let transcribing =
                     ui.talk_overlay && matches!(ui.talk_until, Some(until) if Instant::now() < until) && !task_state;
                 if !holding && !transcribing {
-                    set_text(ui.main, ID_STATUS, &shown);
+                    set_status(ui, &shown);
                     ui.talk_overlay = false;
                     ui.talk_until = None;
                     // Companion states from the brain's labels (the README strip).
@@ -1798,36 +1934,49 @@ fn drain_worker(ui: &mut Ui) {
                     }
                 }
             }
-            ToUi::Line(l) if !l.is_empty() => {
-                if ui.talking.is_some() || ui.released.is_some() {
-                    // Keys still held or the recording is on its way to being
-                    // sent: a late worker line must not cut off push to talk.
-                    append_history(ui.main, &l);
-                    continue;
-                }
-                append_history(ui.main, &l);
-                // An error or an end-of-task line also ends any "Transcribing" wait.
-                set_text(ui.main, ID_STATUS, "Waiting for you");
-                let was_talking = ui.talk_overlay;
-                ui.talk_overlay = false;
-                ui.talk_until = None;
-                if l.starts_with("Done:") {
-                    set_companion(ui, "Done", "Done".into(), Some(4.0));
-                } else if l.starts_with("Error:") {
-                    set_companion(ui, "Error", "Error".into(), Some(6.0));
-                } else if l.starts_with("Stopped") || was_talking {
-                    clear_companion(ui);
-                }
-            }
+            ToUi::Line(l) if !l.is_empty() => end_line(ui, &l, true),
             ToUi::Say(text) => {
-                append_history(ui.main, &text);
+                history(ui, &text);
                 if ui.settings.speak {
                     let _ = ui.voice.send(Some(text));
                 }
             }
             ToUi::Line(_) => {}
             ToUi::Point(at, line) => show_point(ui, at, line),
-            ToUi::Confirm { summary, until, reply } => show_confirm(ui, summary, until, reply),
+            ToUi::Confirm {
+                summary,
+                until,
+                reply,
+                cmd_id,
+            } => {
+                ui.card
+                    .apply_waiting(cmd_id.as_deref(), &summary, until, Instant::now());
+                card_changed(ui);
+                show_confirm(ui, summary, until, reply);
+            }
+            ToUi::Task(t) => {
+                let done = t.state == "done";
+                let stopped = t.state == "stopped";
+                let title = t.title.clone();
+                ui.card.apply_task(&t, Instant::now());
+                card_changed(ui);
+                if done {
+                    end_line(ui, &format!("Done: {title}"), false);
+                } else if stopped {
+                    end_line(ui, &format!("Stopped: {title}"), false);
+                }
+            }
+            ToUi::Step(ev) => {
+                match ev.phase {
+                    freefall_client_core::session::StepPhase::Started => ui.card.apply_step_start(&ev),
+                    freefall_client_core::session::StepPhase::Finished => ui.card.apply_step_done(&ev),
+                }
+                card_changed(ui);
+            }
+            ToUi::Clock(c) => {
+                ui.card.apply_clock(&c);
+                card_changed(ui);
+            }
             ToUi::Recorded(id, result) => recorded(ui, id, result),
             ToUi::ChatGptReady(code) => {
                 ui.checking_chatgpt = false;
@@ -1854,12 +2003,43 @@ fn drain_worker(ui: &mut Ui) {
                     4 => "This account does not list GPT-6.1 Terra. Your saved model is unchanged.",
                     _ => "ChatGPT connection failed. Check Codex and the Freefall Python installation.",
                 };
-                append_history(ui.main, message);
+                history(ui, message);
             }
             ToUi::StopProcessed => ui.stopping = false,
-            ToUi::Idle => show_point(ui, None, String::new()),
+            ToUi::Idle => {
+                show_point(ui, None, String::new());
+                ui.card.finish_unfinished();
+                card_changed(ui);
+            }
             ToUi::Ink(ink) => draw_ink(ui, ink),
         }
+    }
+}
+
+/// A status line (an error, a task result): optionally a card note, the hidden
+/// log, then the status text and companion it implies.
+fn end_line(ui: &mut Ui, l: &str, note: bool) {
+    if note {
+        ui.card.apply_note(l);
+    }
+    append_history(ui.main, l);
+    card_changed(ui);
+    if ui.talking.is_some() || ui.released.is_some() {
+        // Keys still held or the recording is on its way to being sent: a late
+        // worker line must not cut off push to talk.
+        return;
+    }
+    // An error or an end-of-task line also ends any "Transcribing" wait.
+    set_status(ui, "Waiting for you");
+    let was_talking = ui.talk_overlay;
+    ui.talk_overlay = false;
+    ui.talk_until = None;
+    if l.starts_with("Done:") {
+        set_companion(ui, "Done", "Done".into(), Some(4.0));
+    } else if l.starts_with("Error:") {
+        set_companion(ui, "Error", "Error".into(), Some(6.0));
+    } else if l.starts_with("Stopped") || was_talking {
+        clear_companion(ui);
     }
 }
 
@@ -1977,139 +2157,303 @@ fn solid(dc: HDC, r: [i32; 4], color: COLORREF) {
     }
 }
 
-fn paint_main(dc: HDC, hwnd: HWND, w: i32, h: i32) {
-    solid(dc, [0, 0, w, h], C_BG);
-    let (title, small, tiny, open, mode, talk_keys) = with_ui(|ui| {
-        (
-            ui.fonts.title,
-            ui.fonts.small,
-            ui.fonts.tiny,
-            ui.settings_open,
-            ui.settings.mode,
-            ui.talk_keys.clone(),
-        )
-    })
-    .unwrap_or_else(|| {
-        (
-            stock_font(),
-            stock_font(),
-            stock_font(),
-            false,
-            Mode::Background,
-            "Ctrl+Space".to_string(),
-        )
-    });
-
-    // Header: orange leaf logo, title, status dot (the status text is the STATIC).
-    // SAFETY: antialiased circles in our own memory DC; GDI+ is started in run_inner.
+/// Width of one line of text in `font`, measured on the paint DC.
+fn text_width(dc: HDC, s: &str, font: HFONT) -> i32 {
+    if s.is_empty() {
+        return 0;
+    }
+    // SAFETY: our own paint DC; the font is owned by Fonts and only selected here.
     unsafe {
-        let _ = win::aa::circle_aa(dc, 28, 26, 12, rgb(C_ACCENT));
-        let _ = win::aa::circle_aa(dc, 28, 26, 5, rgb(C_ACCENT_HOVER));
-        let _ = win::aa::circle_aa(dc, 33, 21, 5, rgb(C_BG));
+        let prev = SelectObject(dc, font.into());
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let mut sz = SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &w, &mut sz);
+        SelectObject(dc, prev);
+        sz.cx
     }
-    text(dc, "Freefall", [48, 12, 190, 26], C_TEXT, title, TXT_L);
+}
 
-    // Status dot: colour follows the status text.
-    let status = get_text(hwnd, ID_STATUS).to_lowercase();
-    let dot = if status.contains("waiting") || status.contains("idle") {
-        C_AMBER
-    } else if status.contains("listen")
-        || status.contains("transcrib")
-        || status.contains("think")
-        || status.contains("work")
-        || status.contains("starting")
-        || status.contains("connected")
-    {
-        C_ACCENT
-    } else if status.contains("done") {
-        C_GREEN
-    } else if status.contains("error") || status.contains("fail") || status.contains("cannot") {
-        C_RED
-    } else {
-        C_MUTED
-    };
-    // SAFETY: an 8px dot in our own paint DC.
+/// Wrapped, top-aligned text (notes on the task card).
+fn text_wrap(dc: HDC, s: &str, r: [i32; 4], color: COLORREF, font: HFONT) {
+    if s.is_empty() {
+        return;
+    }
+    // SAFETY: our own paint DC; the font is owned by Fonts and only selected here.
     unsafe {
-        let _ = win::aa::circle_aa(dc, 240, 25, 5, rgb(dot));
+        let mut rc = RECT {
+            left: r[0],
+            top: r[1],
+            right: r[0] + r[2],
+            bottom: r[1] + r[3],
+        };
+        let mut w: Vec<u16> = s.encode_utf16().collect();
+        let prev = SelectObject(dc, font.into());
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, color);
+        let _ = DrawTextW(dc, &mut w, &mut rc, DRAW_TEXT_FORMAT(TXT_WRAP));
+        SelectObject(dc, prev);
     }
+}
 
-    // Ask bar: soft gray rounded field with the orange mic and the key cap.
-    rr(dc, [16, 56, 408, 48], 14, C_FIELD, Some(C_BORDER));
-    // SAFETY: the mic badge and key cap in our own memory DC.
-    unsafe {
-        let _ = win::aa::circle_aa(dc, 40, 80, 12, rgb(C_ACCENT));
-        let _ = win::aa::circle_aa(dc, 40, 80, 10, rgb(C_WHITE));
-        let _ = win::aa::rr_aa(dc, 37, 73, 6, 10, 3, rgb(C_ACCENT), None);
-        solid(dc, [35, 86, 10, 2], C_ACCENT);
-        solid(dc, [39, 82, 2, 5], C_ACCENT);
+fn stock_fonts() -> Fonts {
+    let f = stock_font();
+    Fonts {
+        title: f,
+        heading: f,
+        body: f,
+        small: f,
+        label: f,
+        status: f,
+        caption: f,
+        tiny: f,
+        button: f,
+        mono: f,
+        history: f,
     }
-    // Right slot of the ask bar: an orange Send button while there is text to
-    // send, otherwise the talk hot key cap (which is also the real hot key, so
-    // the fallback Ctrl+Shift+Space shows correctly).
-    let ask_empty = get_text(hwnd, ID_ASK).trim().is_empty();
-    if ask_empty {
-        rr(dc, [304, 68, 104, 24], 6, C_WHITE, Some(C_BORDER));
-        text(dc, &talk_keys, [304, 68, 104, 24], C_MUTED, tiny, TXT_C);
-    }
+}
 
-    // Segmented mode control, its description, and the divider above the task card.
-    rr(dc, [16, 116, 408, 40], 12, C_TRACK, None);
-    text(dc, mode_help(mode), [18, 162, 404, 20], C_SUB, small, TXT_L);
-    solid(dc, [0, 196, w, 1], C_HAIR);
+const CARD_R: [i32; 4] = [16, 240, 408, 208];
 
-    // "Now" and the task card (title row with the Stop pill on the right; history below).
-    text(dc, "Now", [18, 206, 120, 20], C_MUTED, tiny, TXT_L);
-    rr(dc, [16, 232, 408, 248], 16, C_CARD, None);
-    if HIST_EMPTY.with(|c| c.get()) {
+fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, talk_keys: &str) {
+    if card.is_empty() {
         text(
             dc,
             &format!("Ask Freefall above, or hold {talk_keys} to talk."),
-            [28, 328, 384, 24],
-            C_MUTED,
-            small,
+            [29, 322, 382, 24],
+            C_SUB,
+            fonts.label,
             TXT_C,
         );
         text(
             dc,
             "Or hold the mic icon and release to send.",
-            [28, 356, 384, 20],
+            [29, 348, 382, 20],
             C_MUTED,
-            tiny,
+            fonts.tiny,
             TXT_C,
         );
+        return;
     }
+    let now = Instant::now();
+    let title = if card.title.trim().is_empty() {
+        "Working…"
+    } else {
+        card.title.trim()
+    };
+    text(dc, title, [29, 254, 226, 24], C_TEXT, fonts.heading, TXT_L);
+    let elapsed = card.elapsed_text(now);
+    text(dc, &elapsed, [256, 255, 78, 22], C_SUB, fonts.mono, TXT_R);
+
+    // The card holds five rows at 29.3 px: when a task has more steps, the
+    // newest five stay visible (the running one is always last).
+    let shown = &card.steps[card.steps.len().saturating_sub(5)..];
+    let row_y = |i: usize| 304.0 + i as f32 * 29.3;
+    if shown.len() > 1 {
+        // SAFETY: antialiased connector in our own memory DC.
+        unsafe {
+            let _ = win::aa::line_aa(
+                dc,
+                39.0,
+                row_y(0),
+                39.0,
+                row_y(shown.len() - 1),
+                1.0,
+                argb(C_CONNECTOR, 0xFF),
+                false,
+            );
+        }
+    }
+    for (i, s) in shown.iter().enumerate() {
+        let cy = row_y(i);
+        let cyi = cy.round() as i32;
+        // SAFETY: antialiased glyphs in our own memory DC; GDI+ started in run_inner.
+        unsafe {
+            match s.status {
+                app::StepStatus::Done => {
+                    let _ = win::aa::circle_aa(dc, 39, cyi, 10, rgb(C_PEACH));
+                    let _ = win::aa::polyline_aa(
+                        dc,
+                        &[(35.3, cy + 0.1), (37.9, cy + 2.8), (42.7, cy - 2.7)],
+                        2.0,
+                        argb(C_ACCENT, 0xFF),
+                        true,
+                    );
+                }
+                app::StepStatus::Active => {
+                    let _ = win::aa::circle_aa(dc, 39, cyi, 8, rgb(C_WHITE));
+                    let _ = win::aa::stroke_circle_aa(dc, 39.0, cy, 7.25, 2.5, argb(C_ACCENT, 0xFF));
+                }
+                app::StepStatus::Waiting => {
+                    let _ = win::aa::circle_aa(dc, 39, cyi, 8, rgb(C_WHITE));
+                    let _ = win::aa::stroke_circle_aa(dc, 39.0, cy, 7.25, 2.5, argb(C_AMBER, 0xFF));
+                }
+                app::StepStatus::Todo => {
+                    let _ = win::aa::circle_aa(dc, 39, cyi, 8, rgb(C_WHITE));
+                    let _ = win::aa::stroke_circle_aa(dc, 39.0, cy, 7.1, 1.8, argb(C_MUTED, 0xFF));
+                }
+                app::StepStatus::Failed => {
+                    let _ = win::aa::circle_aa(dc, 39, cyi, 7, rgb(C_RED_SOFT));
+                    let _ = win::aa::line_aa(dc, 36.0, cy - 3.0, 42.0, cy + 3.0, 2.0, argb(C_RED, 0xFF), true);
+                    let _ = win::aa::line_aa(dc, 42.0, cy - 3.0, 36.0, cy + 3.0, 2.0, argb(C_RED, 0xFF), true);
+                }
+            }
+        }
+        let (font, color) = match s.status {
+            app::StepStatus::Todo => (fonts.body, C_MUTED),
+            app::StepStatus::Active | app::StepStatus::Waiting => (fonts.heading, C_TEXT),
+            app::StepStatus::Done | app::StepStatus::Failed => (fonts.body, C_TEXT),
+        };
+        text(dc, &s.text, [60, cyi - 13, 262, 26], color, font, TXT_L);
+        if s.status == app::StepStatus::Waiting {
+            let left = s.wait_seconds.unwrap_or(0);
+            text(
+                dc,
+                &format!("in {left} s"),
+                [330, cyi - 10, 79, 20],
+                C_AMBER,
+                fonts.mono,
+                TXT_R,
+            );
+        } else if let Some(secs) = s.seconds {
+            text(
+                dc,
+                &format!("{secs:.1} s"),
+                [330, cyi - 10, 79, 20],
+                C_MUTED,
+                fonts.mono,
+                TXT_R,
+            );
+        }
+    }
+
+    // Notes (replies, errors) fill the space under the steps; a chat task with
+    // no steps gets the whole card body.
+    if !card.notes.is_empty() {
+        let top = if shown.is_empty() {
+            286
+        } else {
+            row_y(shown.len()).round() as i32 - 10
+        };
+        let bottom = CARD_R[1] + CARD_R[3] - 12;
+        if top < bottom - 12 {
+            let notes = card.notes.join("\n");
+            text_wrap(dc, &notes, [29, top, 382, bottom - top], C_SUB, fonts.small);
+        }
+    }
+}
+
+fn paint_main(dc: HDC, hwnd: HWND, w: i32, h: i32) {
+    solid(dc, [0, 0, w, h], C_BG);
+    let (fonts, open, mode, talk_keys, card) = with_ui(|ui| {
+        (
+            ui.fonts,
+            ui.settings_open,
+            ui.settings.mode,
+            ui.talk_keys.clone(),
+            ui.card.clone(),
+        )
+    })
+    .unwrap_or_else(|| {
+        (
+            stock_fonts(),
+            false,
+            Mode::Background,
+            "Ctrl+Space".to_string(),
+            app::CardModel::default(),
+        )
+    });
+
+    // Header: leaf mark, name, status dot (the text is the STATIC) and outline gear.
+    // SAFETY: antialiased shapes in our own memory DC; GDI+ is started in run_inner.
+    unsafe {
+        let _ = win::aa::leaf_aa(dc, 33, 30, 23, rgb(C_ACCENT), rgb(C_ACCENT_HI));
+    }
+    text(dc, "Freefall", [48, 14, 110, 30], C_TEXT, fonts.title, TXT_L);
+
+    // Status dot: colour follows the status text and sits just left of it.
+    let status = get_text(hwnd, ID_STATUS);
+    let lower = status.to_lowercase();
+    let dot = if lower.contains("waiting") || lower.contains("idle") {
+        C_AMBER
+    } else if lower.contains("listen")
+        || lower.contains("transcrib")
+        || lower.contains("think")
+        || lower.contains("work")
+        || lower.contains("starting")
+        || lower.contains("connected")
+    {
+        C_ACCENT
+    } else if lower.contains("done") {
+        C_GREEN
+    } else if lower.contains("error") || lower.contains("fail") || lower.contains("cannot") {
+        C_RED
+    } else {
+        C_MUTED
+    };
+    let tw = text_width(dc, &status, fonts.status).min(220);
+    let dot_x = (382 - tw - 11).max(168) as f32;
+    // SAFETY: an antialiased 7 px dot in our own memory DC.
+    unsafe {
+        let _ = win::aa::rr_alpha_aa(dc, dot_x - 3.5, 29.0 - 3.5, 7.0, 7.0, 3.5, argb(dot, 0xFF));
+    }
+    text(dc, &status, [160, 15, 222, 28], C_SUB, fonts.status, TXT_R);
+
+    // Ask bar: soft gray field, orange ring mic, placeholder EDIT, key cap / Send.
+    rr(dc, [16, 56, 408, 49], 13, C_FIELD, Some(C_FIELD_BORDER));
+    // SAFETY: the mic badge in our own memory DC.
+    unsafe {
+        let _ = win::aa::stroke_circle_aa(dc, 41.0, 80.0, 16.9, 2.2, argb(C_ACCENT, 0xFF));
+        let _ = win::aa::mic_aa(dc, 41.0, 80.0, 15.0, rgb(C_ACCENT));
+    }
+    let ask_empty = get_text(hwnd, ID_ASK).trim().is_empty();
+    if ask_empty {
+        let tw = text_width(dc, &talk_keys, fonts.mono);
+        let cap_w = (tw + 20).max(66);
+        let x = 414 - cap_w;
+        rr(dc, [x, 68, cap_w, 25], 7, C_WHITE, Some(C_BORDER));
+        text(dc, &talk_keys, [x, 68, cap_w, 25], C_SUB, fonts.mono, TXT_C);
+    }
+
+    // Segmented mode control, its description, and the divider above the card.
+    rr(dc, [16, 120, 408, 34], 10, C_TRACK, None);
+    text(dc, mode_help(mode), [18, 162, 404, 22], C_SUB, fonts.small, TXT_L);
+    solid(dc, [0, 196, w, 1], C_HAIR);
+
+    // "Now" and the task card (title row with the Stop pill, steps, notes).
+    text(dc, "Now", [18, 213, 120, 20], C_MUTED, fonts.caption, TXT_L);
+    rr(dc, CARD_R, 12, C_CARD, None);
+    paint_card(dc, &fonts, &card, &talk_keys);
 
     // Settings sheet (gear): fields, switches, Save.
     if open {
         solid(dc, [0, 488, w, 1], C_HAIR);
-        text(dc, "Task model", [20, 498, 250, 16], C_MUTED, tiny, TXT_L);
-        rr(dc, [20, 516, 254, 30], 8, C_FIELD, Some(C_BORDER));
+        text(dc, "Task model", [20, 498, 250, 16], C_MUTED, fonts.tiny, TXT_L);
+        rr(dc, [20, 516, 254, 30], 8, C_FIELD, Some(C_FIELD_BORDER));
         text(
             dc,
             "Speech to text  ·  Auto or choose",
             [20, 556, 254, 16],
             C_MUTED,
-            tiny,
+            fonts.tiny,
             TXT_L,
         );
         for (y, title) in [(498, "Task API key"), (556, "Voice API key")] {
-            text(dc, title, [284, y, 136, 16], C_MUTED, tiny, TXT_L);
-            rr(dc, [284, y + 18, 136, 30], 8, C_FIELD, Some(C_BORDER));
+            text(dc, title, [284, y, 136, 16], C_MUTED, fonts.tiny, TXT_L);
+            rr(dc, [284, y + 18, 136, 30], 8, C_FIELD, Some(C_FIELD_BORDER));
         }
         text(
             dc,
             "Private mode  ·  optional app name",
             [20, 614, 400, 16],
             C_MUTED,
-            tiny,
+            fonts.tiny,
             TXT_L,
         );
-        rr(dc, [20, 632, 400, 30], 8, C_FIELD, Some(C_BORDER));
+        rr(dc, [20, 632, 400, 30], 8, C_FIELD, Some(C_FIELD_BORDER));
         solid(dc, [20, 700, 400, 1], C_HAIR);
-        text(dc, "No API key", [240, 710, 94, 34], C_MUTED, tiny, TXT_C);
+        text(dc, "No API key", [240, 710, 94, 34], C_MUTED, fonts.tiny, TXT_C);
     }
 }
-
 /// Owner-drawn controls: the gear, Stop pill, mode segments, switches and Save.
 fn draw_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
     let id = dis.CtlID as i32;
@@ -2138,31 +2482,26 @@ fn draw_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
     }
     match id {
         ID_GEAR => {
-            // A gear: ring, hub and eight teeth around it.
-            let (cx, cy) = (x + w / 2, y + h / 2);
-            // SAFETY: antialiased circles in our own button DC.
-            unsafe {
-                let _ = win::aa::circle_aa(dc, cx, cy, 8, rgb(C_MUTED));
-                let _ = win::aa::circle_aa(dc, cx, cy, 4, rgb(C_BG));
+            // Thin outline gear (rings, hub and eight teeth), with a soft hover wash.
+            if pressed {
+                rr(dc, [x, y, w, h], 6, C_HOVER, None);
             }
-            for i in 0..8 {
-                let a = i as f64 * std::f64::consts::PI / 4.0;
-                let tx = cx + (10.0 * a.cos()).round() as i32 - 2;
-                let ty = cy + (10.0 * a.sin()).round() as i32 - 2;
-                solid(dc, [tx, ty, 4, 4], C_MUTED);
+            // SAFETY: antialiased gear in our own button DC.
+            unsafe {
+                let _ = win::aa::gear_aa(dc, x + w / 2, y + h / 2, 9, rgb(C_SUB));
             }
         }
         ID_STOP => {
-            let fill = if pressed { C_PRESS } else { C_WHITE };
+            let fill = if pressed { C_HOVER } else { C_WHITE };
             rr(dc, [x, y, w, h], h / 2, fill, Some(C_BORDER));
-            // Red square icon, then the label.
-            rr(dc, [x + 15, y + (h - 10) / 2, 10, 10], 2, C_RED, None);
+            // Red rounded square, then the label.
+            rr(dc, [x + 9, y + (h - 9) / 2, 9, 9], 2, C_RED, None);
             text(
                 dc,
                 &hwnd_text(dis.hwndItem),
-                [x + 29, y, w - 37, h],
+                [x + 23, y, w - 25, h],
                 C_TEXT,
-                ui.fonts.button,
+                ui.fonts.label,
                 TXT_L,
             );
         }
@@ -2179,7 +2518,7 @@ fn draw_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
                 &hwnd_text(dis.hwndItem),
                 [x, y, w, h],
                 C_WHITE,
-                ui.fonts.button,
+                ui.fonts.label,
                 TXT_C,
             );
         }
@@ -2197,26 +2536,42 @@ fn draw_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
         }
         id if (ID_MODE_BASE..ID_MODE_BASE + 4).contains(&id) => {
             let idx = (id - ID_MODE_BASE) as usize;
-            let selected = app::modes(ui.settings.drive_allowed).get(idx).copied() == Some(ui.settings.mode);
+            let m = MODE_ORDER.get(idx).copied().unwrap_or(Mode::Background);
+            let enabled = mode_enabled(m, ui.settings.drive_allowed);
+            let selected = enabled && ui.settings.mode == m;
             if selected {
-                rr(
-                    dc,
-                    [x, y, w, h],
-                    8,
-                    if pressed { C_HOVER } else { C_SEL },
-                    Some(C_BORDER),
-                );
+                // White pill with a soft drop shadow on the sunken track.
+                // SAFETY: alpha shadow and pill in our own button DC.
+                unsafe {
+                    let _ = win::aa::rr_alpha_aa(
+                        dc,
+                        x as f32 - 1.0,
+                        y as f32 + 1.0,
+                        w as f32 + 2.0,
+                        h as f32 + 1.0,
+                        9.0,
+                        0x0A00_0000,
+                    );
+                    let _ = win::aa::rr_alpha_aa(dc, x as f32, y as f32 + 1.0, w as f32, h as f32, 8.0, 0x1400_0000);
+                }
+                rr(dc, [x, y, w, h], 8, if pressed { C_HOVER } else { C_SEL }, None);
                 text(
                     dc,
                     &hwnd_text(dis.hwndItem),
                     [x, y, w, h],
                     C_TEXT,
-                    ui.fonts.button,
+                    ui.fonts.label,
                     TXT_C,
                 );
             } else {
-                let fg = if pressed { C_TEXT } else { C_CHIP };
-                text(dc, &hwnd_text(dis.hwndItem), [x, y, w, h], fg, ui.fonts.button, TXT_C);
+                let fg = if !enabled {
+                    C_MUTED
+                } else if pressed {
+                    C_TEXT
+                } else {
+                    C_CHIP
+                };
+                text(dc, &hwnd_text(dis.hwndItem), [x, y, w, h], fg, ui.fonts.small, TXT_C);
             }
         }
         ID_DRIVE | ID_SPEAK => {
@@ -2325,6 +2680,22 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             paint_window(h);
             LRESULT(0)
         }
+        WM_PRINT | WM_PRINTCLIENT => {
+            // PrintWindow / thumbnails: paint the popover into the caller's DC.
+            // WM_PRINT then lets DefWindowProc print every child control too.
+            let dc = HDC(wp.0 as *mut _);
+            let mut rc = RECT::default();
+            // SAFETY: our own window and the caller-provided DC.
+            unsafe {
+                let _ = GetClientRect(h, &mut rc);
+                paint_main(dc, h, rc.right.max(1), rc.bottom.max(1));
+                if msg == WM_PRINT {
+                    DefWindowProcW(h, msg, wp, lp)
+                } else {
+                    LRESULT(0)
+                }
+            }
+        }
         WM_CTLCOLOREDIT => {
             let dc = HDC(wp.0 as *mut _);
             // SAFETY: a device context from our own child edit.
@@ -2347,7 +2718,7 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             } else if id == ID_HINT {
                 // Placeholder over the ask field: the field's own brush, so no box shows.
                 unsafe {
-                    SetTextColor(dc, C_MUTED);
+                    SetTextColor(dc, C_HINT);
                     SetBkColor(dc, C_FIELD);
                 }
                 LRESULT(PAL.with(|p| p.field.0 as isize))
@@ -2357,7 +2728,7 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 unsafe {
                     SetBkMode(dc, OPAQUE);
                     SetBkColor(dc, C_BG);
-                    SetTextColor(dc, C_MUTED);
+                    SetTextColor(dc, C_SUB);
                 }
                 LRESULT(PAL.with(|p| p.bg.0 as isize))
             }
@@ -2396,9 +2767,9 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     let _ = ShowWindow(item(h, ID_SEND), if empty { SW_HIDE } else { SW_SHOWNA });
                     let slot = RECT {
                         left: 300,
-                        top: 62,
-                        right: 414,
-                        bottom: 98,
+                        top: 60,
+                        right: 418,
+                        bottom: 100,
                     };
                     let _ = InvalidateRect(Some(h), Some(&slot), false);
                     // A protected window can remain occluded to the compositor.
@@ -2416,7 +2787,7 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_LBUTTONDOWN
-            if (24..56).contains(&((lp.0 & 0xffff) as i32)) && (64..96).contains(&(((lp.0 >> 16) & 0xffff) as i32)) =>
+            if (21..62).contains(&((lp.0 & 0xffff) as i32)) && (62..99).contains(&(((lp.0 >> 16) & 0xffff) as i32)) =>
         {
             with_ui(|ui| talk_start(ui, true));
             LRESULT(0)
@@ -2429,6 +2800,7 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             match wp.0 {
                 TIMER_TALK => with_ui(talk_poll),
                 TIMER_COUNTDOWN => with_ui(countdown_tick),
+                TIMER_CARD => with_ui(card_tick),
                 TIMER_STATE => {
                     let result = with_ui(companion_tick);
                     if result.is_some() && unsafe { IsWindowVisible(h).as_bool() } {
@@ -3276,12 +3648,15 @@ fn run_inner() -> Result<(), String> {
             talk_overlay: false,
             settings_open: false,
             companion: None,
+            card: app::CardModel::default(),
+            card_ticking: false,
+            stop_shown: false,
         })
     });
     if talk_keys.starts_with("the talk keys") {
         with_ui(|ui| {
-            append_history(
-                ui.main,
+            history(
+                ui,
                 "Voice hotkey unavailable: another app has Ctrl+Space, Ctrl+Shift+Space and Ctrl+Alt+Space. Hold the mic icon to talk.",
             )
         });
@@ -3289,6 +3664,13 @@ fn run_inner() -> Result<(), String> {
     // SAFETY: a timer on our own window; hides transient companion states (Done, Error).
     unsafe {
         SetTimer(Some(main), TIMER_STATE, 500, None);
+    }
+    if std::env::var_os("FREEFALL_UI_DEMO_TASK").is_some() {
+        // UI preview only: the README's task card ("Search for Jev") without a session.
+        with_ui(|ui| {
+            ui.card = app::CardModel::demo(Instant::now());
+            card_changed(ui);
+        });
     }
     if std::env::var_os("FREEFALL_UI_DEMO_CONFIRM").is_some() {
         // UI preview only: shows the confirmation pill with sample text.

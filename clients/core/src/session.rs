@@ -56,6 +56,28 @@ pub type ConfirmAsker = Box<dyn FnMut(&ConfirmRequest) -> bool>;
 /// a UI can show where it acts or draw what Guide mode points at.
 pub type CommandObserver = Box<dyn FnMut(&WireCommand, Option<[f64; 2]>, Option<Mapping>)>;
 
+/// Which end of a command a [`StepEvent`] describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepPhase {
+    Started,
+    Finished,
+}
+
+/// One step of a task card: a command about to run or just finished.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepEvent {
+    pub cmd_id: String,
+    pub line: String,
+    pub phase: StepPhase,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub ms: f64,
+}
+
+/// Sees each command start and finish, in execution order, with its outcome and
+/// duration in milliseconds.
+pub type StepObserver = Box<dyn FnMut(StepEvent)>;
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -117,6 +139,7 @@ pub struct Client<T: Transport> {
     monitor: Option<UserMonitor>,
     asker: Option<ConfirmAsker>,
     observer: Option<CommandObserver>,
+    step_observer: Option<StepObserver>,
     audio_seq: u32,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
@@ -153,6 +176,7 @@ impl<T: Transport> Client<T> {
             monitor: None,
             asker: None,
             observer: None,
+            step_observer: None,
             audio_seq: 0,
             log: Vec::new(),
             ink_hints: Vec::new(),
@@ -412,7 +436,7 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_) | BrainEvent::Clock(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -435,13 +459,30 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
+            let t0 = Instant::now();
             if self.observer.is_some() {
                 let (point, mapping) = (self.screen_point(&c), self.mapping_for(&c));
                 if let Some(observe) = self.observer.as_mut() {
                     observe(&c, point, mapping);
                 }
             }
+            self.emit_step(StepEvent {
+                cmd_id: c.cmd_id.clone(),
+                line: c.line.clone(),
+                phase: StepPhase::Started,
+                ok: true,
+                error: None,
+                ms: 0.0,
+            });
             let result = self.execute(&c);
+            self.emit_step(StepEvent {
+                cmd_id: c.cmd_id.clone(),
+                line: c.line.clone(),
+                phase: StepPhase::Finished,
+                ok: result.ok,
+                error: result.error.clone(),
+                ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
             self.finished.push(result);
             self.queue.pop_front();
         }
@@ -594,6 +635,16 @@ impl<T: Transport> Client<T> {
         self.observer = Some(observer);
     }
 
+    pub fn set_step_observer(&mut self, observer: StepObserver) {
+        self.step_observer = Some(observer);
+    }
+
+    fn emit_step(&mut self, ev: StepEvent) {
+        if let Some(observe) = self.step_observer.as_mut() {
+            observe(ev);
+        }
+    }
+
     /// Push to talk: PCM16, 24 kHz, mono, sent while the talk keys are held.
     pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
         if pcm.is_empty() || pcm.len() % 2 != 0 {
@@ -742,15 +793,26 @@ impl<T: Transport> Client<T> {
         };
         let released = self.release_input();
         self.wake = None;
-        let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
+        let queued: Vec<WireCommand> = self.queue.drain(..).collect();
         let at = self.now();
-        self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
-            cmd_id: id.clone(),
-            ok: false,
-            at,
-            error: Some("bad_command: interrupted by the user".into()),
-            observed: None,
-        }));
+        for c in &queued {
+            self.finished.push(CommandResult {
+                cmd_id: c.cmd_id.clone(),
+                ok: false,
+                at,
+                error: Some("bad_command: interrupted by the user".into()),
+                observed: None,
+            });
+            self.emit_step(StepEvent {
+                cmd_id: c.cmd_id.clone(),
+                line: c.line.clone(),
+                phase: StepPhase::Finished,
+                ok: false,
+                error: Some("interrupted by the user".into()),
+                ms: 0.0,
+            });
+        }
+        let cmd_ids: Vec<String> = queued.into_iter().map(|c| c.cmd_id).collect();
         let nack = InputNack {
             scope,
             cmd_ids,

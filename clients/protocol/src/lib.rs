@@ -8,6 +8,7 @@
 //! every field of every client-to-brain payload.
 
 pub mod brain;
+pub use brain::ClockReport;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -415,6 +416,7 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    Clock(ClockReport),
     Other(String),
 }
 
@@ -443,6 +445,7 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::CLOCK_REPORT => BrainEvent::Clock(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })
@@ -497,9 +500,34 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(BrainEvent::parse(r#"{"type":"nope","data":{}}"#).is_err());
-        assert_eq!(
-            BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
-            BrainEvent::Other("clock.report".into())
-        );
+        match BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap() {
+            BrainEvent::Clock(c) => {
+                assert_eq!(c.cmd_id, "c");
+                assert_eq!(
+                    (c.obs, c.net, c.inf, c.line, c.disp, c.app, c.fb),
+                    (None, None, None, None, None, None, None)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_clock_report_with_timings() {
+        let text = r#"{"type":"clock.report","id":"e","session":"s","ts":1,
+            "data":{"cmd_id":"c1","obs":1.5,"net":2.0,"inf":3.0,"line":4.0,"disp":5.0,"app":6.0,"fb":7.0}}"#;
+        match BrainEvent::parse(text).unwrap() {
+            BrainEvent::Clock(c) => {
+                assert_eq!(c.cmd_id, "c1");
+                assert_eq!(c.obs, Some(1.5));
+                assert_eq!(c.net, Some(2.0));
+                assert_eq!(c.inf, Some(3.0));
+                assert_eq!(c.line, Some(4.0));
+                assert_eq!(c.disp, Some(5.0));
+                assert_eq!(c.app, Some(6.0));
+                assert_eq!(c.fb, Some(7.0));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
