@@ -43,16 +43,23 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 menu-bar popover:
 
 - **Icon in the notification area.** Click it to show or hide the window;
-  right-click for **Open Freefall** and **Quit**. Closing the window only hides
-  it.
+  right-click for **Open Freefall**, **Settings…**, **Launch at login** (Run
+  key entry; a checkout uses `Start-Freefall.cmd` so the venv and brain path
+  work) and **Quit**. Closing the window only hides it. The popover remembers
+  where you dragged it (first open: bottom-right of the primary work area) and
+  scales with the display DPI (the 440 px design is drawn at 125 % DPI;
+  `FREEFALL_UI_SCALE` overrides the factor for UI previews).
 - **Ask field and Now card.** Type a request and press Enter or click the
   orange **Send ↵** button that replaces the key cap while there is text. The
   **Now** task card shows the task's steps, timings and notes; Stop ends the
-  task. Session messages are logged inside the card; there is no separate
-  history window yet.
-- **Mode.** Background, Dry-run, Guide and Drive as a segmented control;
-  Drive appears only after "Allow Drive mode" is checked, saved and
-  confirmed once.
+  task, and a second ask waits for Stop. A reply or successful `done` summary
+  adds **Copy / Insert / Dismiss** links at the bottom of the card (`Insert`
+  types the answer through the brain's safety gate and needs the session used
+  by the last task). Session messages are logged inside the card; there is no
+  separate history window yet.
+- **Mode.** Dry-run, Background, Drive and Guide as a four-cell segmented
+  control; Drive is dimmed and inert until "Allow Drive mode" is checked,
+  saved and confirmed once. Confirmations apply in every mode.
 - **Confirmations.** In every mode, when the brain asks before a send,
   delete, payment or password, a glass pill floats near the pointer with a
   countdown (3 s, the macOS default; capped by the app), the summary, Cancel
@@ -97,12 +104,14 @@ menu-bar popover:
   `..\freefall\.venv`), `PYTHONPATH` set to this checkout's `src` and
   `PYTHONSAFEPATH=1`. Only one copy runs; launching again brings the window
   forward. The window opens topmost; the tray icon toggles it and its menu
-  has **Open Freefall** and **Quit**.
+  has **Open Freefall**, **Settings…**, **Launch at login** and **Quit**.
 
 - **Which app.** "Private mode" names one app (as `--private`): only its
   windows are captured and read. Without one, Background works in the app
-  that was in front when you asked (clicked the icon or held the talk keys),
-  sharing and reading only that app; Dry-run and Guide share the full screen.
+  that was in front before Freefall took focus (the foreground window is
+  sampled several times a second while the app runs, so a typed ask knows the
+  app you were just using), sharing and reading only that app; Dry-run and
+  Guide share the full screen.
 - **Spoken replies.** Off by default; when on, replies are spoken with the
   Windows voice on this computer (no network). The talk keys or Stop
   silence it.

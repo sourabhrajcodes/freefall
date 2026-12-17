@@ -81,6 +81,8 @@ const ID_NOW: i32 = 201;
 const ID_CANCEL: i32 = 202;
 const ID_QUIT: usize = 301;
 const ID_OPEN: usize = 302;
+const ID_TRAY_SETTINGS: usize = 303;
+const ID_TRAY_STARTUP: usize = 304;
 const TIMER_TALK: usize = 1;
 const TIMER_COUNTDOWN: usize = 2;
 const HOTKEY_TALK: i32 = 1;
@@ -126,6 +128,7 @@ const C_RED_SOFT: COLORREF = COLORREF(0x00E0DBED); // #EDDBE0 failed glyph fill 
 const C_TRACK_OFF: COLORREF = COLORREF(0x00D6D3D1); // #D1D3D6
 const TIMER_STATE: usize = 3;
 const TIMER_CARD: usize = 4;
+const TIMER_FRONT: usize = 5;
 
 const TXT_L: u32 = DT_LEFT.0 | DT_SINGLELINE.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0 | DT_NOPREFIX.0;
 const TXT_C: u32 = TXT_L | DT_CENTER.0;
@@ -160,10 +163,11 @@ impl Fonts {
     fn new() -> Fonts {
         let mk = |size: i32, weight: i32, face: &str| -> HFONT {
             let name = wide(face);
+            let height = (size as f32 * ui_scale()).round().max(1.0) as i32;
             // SAFETY: a GDI font made from a static face name; kept for the process.
             unsafe {
                 CreateFontW(
-                    -size,
+                    -height,
                     0,
                     0,
                     0,
@@ -202,6 +206,27 @@ fn argb(c: COLORREF, alpha: u8) -> u32 {
     ((alpha as u32) << 24) | rgb(c)
 }
 
+/// Design-pixel → physical-pixel factor from the startup DPI (1.0 at 125 %).
+fn ui_scale() -> f32 {
+    win::aa::ui_scale()
+}
+
+/// One design pixel value in physical pixels.
+fn px(v: i32) -> i32 {
+    (v as f32 * ui_scale()).round() as i32
+}
+
+/// A design-pixel rect in physical pixels.
+fn scaled_rect(r: [i32; 4]) -> [i32; 4] {
+    let s = ui_scale();
+    [
+        (r[0] as f32 * s).round() as i32,
+        (r[1] as f32 * s).round() as i32,
+        (r[2] as f32 * s).round() as i32,
+        (r[3] as f32 * s).round() as i32,
+    ]
+}
+
 /// Brushes that must outlive a WM_CTLCOLOR* message, made once.
 struct Pal {
     bg: HBRUSH,
@@ -234,6 +259,7 @@ fn text(dc: HDC, s: &str, r: [i32; 4], color: COLORREF, font: HFONT, flags: u32)
     if s.is_empty() {
         return; // DrawTextW with a zero-length slice would pass a dangling pointer
     }
+    let r = scaled_rect(r);
     // SAFETY: our own paint DC; the font is owned by Fonts and only selected here.
     unsafe {
         let mut rc = RECT {
@@ -320,6 +346,8 @@ thread_local! {
     static CONFIRM: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
     /// Where the glass confirmation pill currently sits (screen pixels).
     static CONFIRM_POS: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    /// The popover has been placed at its first-show spot; later opens keep its position.
+    static MAIN_PLACED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The window state, unless a handler up the stack has it: setting a
@@ -732,6 +760,32 @@ fn worker(rx: Receiver<ToWorker>, ui: impl Fn(ToUi) + Clone + 'static, mut setti
                 active = false;
                 ui(ToUi::Idle);
             }
+            Some(ToWorker::InsertAnswer(text)) => {
+                if active {
+                    ui(ToUi::Line(
+                        "A task is running. Wait for it to finish or press Stop.".into(),
+                    ));
+                    continue;
+                }
+                if client.is_none() {
+                    ui(ToUi::Line("Run a task first, then insert its answer.".into()));
+                    continue;
+                }
+                if let Some(c) = client.as_mut() {
+                    let mut send = || -> Result<(), String> {
+                        if !c.capture_once()? {
+                            return Err(
+                                "Screen capture is not allowed right now, so the answer was not inserted.".into(),
+                            );
+                        }
+                        c.send_answer_insert(&text)
+                    };
+                    if let Err(e) = send() {
+                        ui(ToUi::Line(e));
+                        client = None;
+                    }
+                }
+            }
             None => {}
         }
         let Some(c) = client.as_mut() else { continue };
@@ -798,19 +852,24 @@ fn speaker(rx: Receiver<Option<String>>) {
 
 /// Record the default microphone as PCM16 24 kHz mono (Windows converts)
 /// into a bounded in-memory buffer, discarded on cancellation.
+fn mic_err(what: &str, err: windows::core::Error) -> String {
+    format!("microphone: {what}: {err}")
+}
+
 fn record(stop: Arc<AtomicBool>) -> Result<Vec<u8>, String> {
     let mut pcm = Vec::new();
-    let e = |what: &'static str| move |err: windows::core::Error| format!("microphone: {what}: {err}");
     // SAFETY: COM calls on this thread's apartment; buffers are read only
     // between GetBuffer and ReleaseBuffer.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let devices: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(e("devices"))?;
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|err| mic_err("devices", err))?;
         let device = devices
             .GetDefaultAudioEndpoint(eCapture, eConsole)
-            .map_err(e("no microphone"))?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(e("activate"))?;
+            .map_err(|err| mic_err("no microphone", err))?;
+        let client: IAudioClient = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|err| mic_err("activate", err))?;
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
             nChannels: 1,
@@ -829,12 +888,12 @@ fn record(stop: Arc<AtomicBool>) -> Result<Vec<u8>, String> {
                 &format,
                 None,
             )
-            .map_err(e("format"))?;
-        let capture: IAudioCaptureClient = client.GetService().map_err(e("capture"))?;
+            .map_err(|err| mic_err("format", err))?;
+        let capture: IAudioCaptureClient = client.GetService().map_err(|err| mic_err("capture", err))?;
         if stop.load(Ordering::Relaxed) {
             return Ok(pcm);
         }
-        client.Start().map_err(e("start"))?;
+        client.Start().map_err(|err| mic_err("start", err))?;
         // Stop capture on every exit from this scope, including error `?` returns.
         struct StopOnDrop<'a>(&'a IAudioClient);
         impl Drop for StopOnDrop<'_> {
@@ -852,18 +911,18 @@ fn record(stop: Arc<AtomicBool>) -> Result<Vec<u8>, String> {
                 return Err("Recording exceeded two minutes and was discarded.".into());
             }
             std::thread::sleep(Duration::from_millis(20));
-            while capture.GetNextPacketSize().map_err(e("read"))? > 0 {
+            while capture.GetNextPacketSize().map_err(|err| mic_err("read", err))? > 0 {
                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
                 capture
                     .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
-                    .map_err(e("read"))?;
+                    .map_err(|err| mic_err("read", err))?;
                 let bytes = frames as usize * 2;
                 let chunk = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                     vec![0u8; bytes]
                 } else {
                     std::slice::from_raw_parts(data, bytes).to_vec()
                 };
-                capture.ReleaseBuffer(frames).map_err(e("read"))?;
+                capture.ReleaseBuffer(frames).map_err(|err| mic_err("read", err))?;
                 if pcm.len() + chunk.len() > 120 * 48_000 {
                     return Err("Recording too long. Try a shorter request.".into());
                 }
@@ -874,12 +933,24 @@ fn record(stop: Arc<AtomicBool>) -> Result<Vec<u8>, String> {
     Ok(pcm)
 }
 
-/// Remember the app in front, unless it is one of Freefall's own windows.
-fn note_front(ui: &mut Ui) {
-    // SAFETY: plain window queries.
+/// Whether `h` is one of Freefall's own top-level windows (or a child of one).
+fn own_window(ui: &Ui, h: HWND) -> bool {
+    if h.0.is_null() {
+        return true;
+    }
+    let own = [ui.main, ui.confirm, ui.overlay, ui.ink];
+    // SAFETY: plain window query.
+    own.contains(&h) || own.contains(&unsafe { GetAncestor(h, GA_ROOTOWNER) })
+}
+
+/// Sample the foreground window: remember the app in front for Background /
+/// Private mode targets whenever it is not one of Freefall's own windows.
+/// Called from a light timer so typed asks know the app used before the
+/// popover took focus.
+fn sample_front(ui: &mut Ui) {
+    // SAFETY: plain window query.
     let h = unsafe { GetForegroundWindow() };
-    let own = [ui.main, ui.confirm, ui.overlay];
-    if !h.0.is_null() && !own.contains(&h) && unsafe { GetAncestor(h, GA_ROOTOWNER) } != ui.main {
+    if !own_window(ui, h) {
         ui.front = Some(h.0 as isize);
     }
 }
@@ -947,7 +1018,6 @@ fn talk_start(ui: &mut Ui, mouse: bool) {
         ui.talk_until = None;
         ui.recording_id = ui.recording_id.wrapping_add(1);
     }
-    note_front(ui);
     if !mic_held(mouse) {
         history(
             ui,
@@ -1057,6 +1127,7 @@ fn control(
     id: i32,
     font: HFONT,
 ) -> HWND {
+    let r = scaled_rect(r);
     // SAFETY: a child window of our own top-level window.
     let h = unsafe {
         CreateWindowExW(
@@ -1297,16 +1368,6 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
     unsafe {
         let _ = ShowWindow(item(h, ID_STATUS), SW_HIDE);
     }
-    control(
-        h,
-        w!("BUTTON"),
-        "",
-        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
-        Default::default(),
-        [394, 14, 28, 30],
-        ID_GEAR,
-        fonts.button,
-    );
     // Ask field: borderless EDIT inside the painted rounded field; a STATIC
     // placeholder shows while it is empty (it passes clicks through to the EDIT).
     let _ask = control(
@@ -1356,7 +1417,20 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
     unsafe {
         let _ = ShowWindow(item(h, ID_STOP), SW_HIDE);
     }
-    // History inside the task card; hidden while empty (the painted empty state shows).
+    // Mode cells come right after the main controls in tab order; the gear has
+    // a real window text so screen readers name the button "Settings".
+    create_modes(h, s.drive_allowed, fonts);
+    control(
+        h,
+        w!("BUTTON"),
+        "Settings",
+        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+        Default::default(),
+        [394, 14, 28, 30],
+        ID_GEAR,
+        fonts.button,
+    );
+    // Hidden history log inside the task card; the painted task card is visible.
     let hist = control(
         h,
         w!("EDIT"),
@@ -1486,7 +1560,6 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
             let _ = ShowWindow(item(h, id), SW_HIDE);
         }
     }
-    create_modes(h, s.drive_allowed, fonts);
 }
 
 /// Show or fold the settings sheet, keeping the popover's bottom edge in place.
@@ -1494,19 +1567,16 @@ fn toggle_settings(ui: &mut Ui) {
     ui.settings_open = !ui.settings_open;
     let open = ui.settings_open;
     let mut rc = RECT::default();
-    let h = if open { H_SETTINGS } else { H_COMPACT };
+    let h = if open { px(H_SETTINGS) } else { px(H_COMPACT) };
+    let w = px(WIN_W);
     // SAFETY: our own window and child controls.
     unsafe {
         let _ = GetWindowRect(ui.main, &mut rc);
-        let _ = SetWindowPos(
-            ui.main,
-            None,
-            rc.left,
-            rc.bottom - h,
-            WIN_W,
-            h,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        let area = work_area_of_window(ui.main);
+        // Keep the bottom edge anchored, but never push the header off-screen.
+        let x = rc.left.clamp(area.left, (area.right - w).max(area.left));
+        let y = (rc.bottom - h).max(area.top + 8);
+        let _ = SetWindowPos(ui.main, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         for id in [
             ID_MODEL,
             ID_KEY,
@@ -1805,6 +1875,22 @@ fn work_area_at(pt: POINT) -> RECT {
         );
         area
     }
+}
+
+/// Work area of the monitor the window is on (falls back to the primary one).
+fn work_area_of_window(h: HWND) -> RECT {
+    // SAFETY: plain monitor query; `info` is sized for the call.
+    unsafe {
+        let monitor = windows::Win32::Graphics::Gdi::MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !monitor.is_invalid() && GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return info.rcWork;
+        }
+    }
+    work_area_at(POINT { x: 0, y: 0 })
 }
 
 fn show_confirm(ui: &mut Ui, summary: String, until: Instant, reply: Sender<bool>) {
@@ -2150,16 +2236,8 @@ fn toggle_main(main: HWND) {
             let _ = ShowWindow(main, SW_HIDE);
             return;
         }
-        let mut area = RECT::default();
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut area as *mut _ as *mut _),
-            Default::default(),
-        );
         let mut r = RECT::default();
         let _ = GetWindowRect(main, &mut r);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
         // Show FIRST, then raise to topmost. On Windows 11 ARM64 (26100)
         // SetWindowPos(HWND_TOPMOST) on a hidden window returns TRUE but leaves
         // WS_EX_TOPMOST unset, so the popover used to open behind maximized apps.
@@ -2167,12 +2245,81 @@ fn toggle_main(main: HWND) {
         if IsIconic(main).as_bool() {
             let _ = ShowWindow(main, SW_RESTORE);
         }
-        let x = (area.right - w - 12).max(area.left + 8);
-        let y = (area.bottom - h - 12).max(area.top + 8);
-        let _ = SetWindowPos(main, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE);
+        if !MAIN_PLACED.with(|c| c.get()) {
+            // First show: bottom-right of the primary work area. Later opens
+            // keep wherever the person dragged the popover.
+            let area = work_area_at(POINT { x: 0, y: 0 });
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let x = (area.right - w - 12).max(area.left + 8);
+            let y = (area.bottom - h - 12).max(area.top + 8);
+            let _ = SetWindowPos(main, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE);
+            MAIN_PLACED.with(|c| c.set(true));
+        } else {
+            let _ = SetWindowPos(main, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
         let _ = SetForegroundWindow(main);
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(item(main, ID_ASK)));
         repaint_main(main);
+    }
+}
+
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "Freefall";
+
+/// How Startup launches Freefall: the checkout's Start-Freefall.cmd when there
+/// is one (it wires the Python brain and venv), else the exe itself.
+fn startup_command() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?.to_path_buf();
+    for _ in 0..5 {
+        let launcher = dir.join("Start-Freefall.cmd");
+        if launcher.is_file() {
+            return Some(format!("cmd.exe /c \"{}\"", launcher.display()));
+        }
+        dir = dir.parent()?.to_path_buf();
+    }
+    Some(format!("\"{}\"", exe.display()))
+}
+
+fn launch_at_login_enabled() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("reg")
+        .args(["query", RUN_KEY, "/v", RUN_VALUE])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn set_launch_at_login(enable: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if !enable && !launch_at_login_enabled() {
+        return Ok(());
+    }
+    let out = if enable {
+        let value = startup_command().ok_or("cannot find the Freefall executable")?;
+        std::process::Command::new("reg")
+            .args(["add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &value, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+    } else {
+        std::process::Command::new("reg")
+            .args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+    }
+    .map_err(|e| format!("Startup registry: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            "Startup registry update failed".into()
+        } else {
+            err
+        })
     }
 }
 
@@ -2181,6 +2328,15 @@ fn tray_menu(main: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open Freefall"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, w!("Settings…"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let checked = if launch_at_login_enabled() {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        let _ = AppendMenuW(menu, MF_STRING | checked, ID_TRAY_STARTUP, w!("Launch at login"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
@@ -2189,6 +2345,26 @@ fn tray_menu(main: HWND) {
         let _ = DestroyMenu(menu);
         match chosen {
             ID_OPEN => toggle_main(main),
+            ID_TRAY_SETTINGS => {
+                if !IsWindowVisible(main).as_bool() {
+                    toggle_main(main);
+                }
+                with_ui(|ui| {
+                    if !ui.settings_open {
+                        toggle_settings(ui);
+                    }
+                });
+            }
+            ID_TRAY_STARTUP => {
+                let enable = !launch_at_login_enabled();
+                if let Err(e) = set_launch_at_login(enable) {
+                    message_box(
+                        main,
+                        &format!("Could not change Launch at login: {e}"),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+            }
             ID_QUIT => {
                 let _ = DestroyWindow(main);
             }
@@ -2217,8 +2393,9 @@ fn paint_window(h: HWND) {
     }
 }
 
-/// A plain filled rectangle in our paint DC.
+/// A plain filled rectangle in our paint DC (design pixels).
 fn solid(dc: HDC, r: [i32; 4], color: COLORREF) {
+    let r = scaled_rect(r);
     // SAFETY: a rectangle into our own paint DC; the brush is deleted here.
     unsafe {
         let b = CreateSolidBrush(color);
@@ -2245,7 +2422,7 @@ fn text_width(dc: HDC, s: &str, font: HFONT) -> i32 {
         let mut sz = SIZE::default();
         let _ = GetTextExtentPoint32W(dc, &w, &mut sz);
         SelectObject(dc, prev);
-        sz.cx
+        (sz.cx as f32 / ui_scale()).round() as i32
     }
 }
 
@@ -2254,6 +2431,7 @@ fn text_wrap(dc: HDC, s: &str, r: [i32; 4], color: COLORREF, font: HFONT) {
     if s.is_empty() {
         return;
     }
+    let r = scaled_rect(r);
     // SAFETY: our own paint DC; the font is owned by Fonts and only selected here.
     unsafe {
         let mut rc = RECT {
@@ -2289,13 +2467,22 @@ fn stock_fonts() -> Fonts {
 }
 
 const CARD_R: [i32; 4] = [16, 240, 408, 208];
+/// Answer action hit rects inside the card (Copy, Insert, Dismiss), in design pixels.
+const ACT_COPY: [i32; 4] = [29, 410, 40, 24];
+const ACT_INSERT: [i32; 4] = [73, 410, 44, 24];
+const ACT_DISMISS: [i32; 4] = [121, 410, 52, 24];
 
-fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, talk_keys: &str) {
+fn in_rect(x: i32, y: i32, r: [i32; 4]) -> bool {
+    x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
+}
+
+fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, talk_keys: &str, demo_model: bool) {
     if card.is_empty() {
+        let top = if demo_model { 296 } else { 322 };
         text(
             dc,
             &format!("Ask Freefall above, or hold {talk_keys} to talk."),
-            [29, 322, 382, 24],
+            [29, top, 382, 24],
             C_SUB,
             fonts.label,
             TXT_C,
@@ -2303,11 +2490,30 @@ fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, talk_keys: &str) {
         text(
             dc,
             "Or hold the mic icon and release to send.",
-            [29, 348, 382, 20],
+            [29, top + 26, 382, 20],
             C_MUTED,
             fonts.tiny,
             TXT_C,
         );
+        if demo_model {
+            // First-run hint: the default demo model plans only and clicks nothing.
+            text(
+                dc,
+                "Demo model selected: it plans but clicks nothing.",
+                [29, top + 62, 382, 20],
+                C_ACCENT,
+                fonts.caption,
+                TXT_C,
+            );
+            text(
+                dc,
+                "Open the gear to pick a model or Connect ChatGPT.",
+                [29, top + 84, 382, 20],
+                C_MUTED,
+                fonts.tiny,
+                TXT_C,
+            );
+        }
         return;
     }
     let now = Instant::now();
@@ -2319,11 +2525,12 @@ fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, talk_keys: &str) {
     }
 
     // The card holds five rows at 29.3 px, or four rows at 28 px when notes
-    // (replies, errors) need a strip under them. When a task has more steps,
-    // the newest rows stay visible (the running one is always last).
+    // (replies, errors) or the answer actions need a strip under them. When a
+    // task has more steps, the newest rows stay visible (the running one is last).
     let has_notes = !card.notes.is_empty();
-    let max_rows = if has_notes { 4 } else { 5 };
-    let row_step = if has_notes { 28.0 } else { 29.3 };
+    let has_answer = card.answer.is_some();
+    let max_rows = if has_notes || has_answer { 4 } else { 5 };
+    let row_step = if has_notes || has_answer { 28.0 } else { 29.3 };
     let shown = &card.steps[card.steps.len().saturating_sub(max_rows)..];
     let row_y = |i: usize| 304.0 + i as f32 * row_step;
     if shown.len() > 1 {
@@ -2412,23 +2619,95 @@ fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, talk_keys: &str) {
         } else {
             row_y(shown.len()).round() as i32 - 12
         };
-        let bottom = CARD_R[1] + CARD_R[3] - 10;
+        let bottom = if has_answer {
+            ACT_COPY[1] - 4
+        } else {
+            CARD_R[1] + CARD_R[3] - 10
+        };
         if top < bottom - 12 {
             let notes = card.notes.join("\n");
             text_wrap(dc, &notes, [29, top, 382, bottom - top], C_SUB, fonts.small);
         }
     }
+
+    // Answer actions: Copy / Insert / Dismiss (Insert needs a finished task).
+    if has_answer {
+        text(dc, "Copy", ACT_COPY, C_SUB, fonts.caption, TXT_C);
+        let insert_color = if card.is_active() { C_MUTED } else { C_SUB };
+        text(dc, "Insert", ACT_INSERT, insert_color, fonts.caption, TXT_C);
+        text(dc, "Dismiss", ACT_DISMISS, C_SUB, fonts.caption, TXT_C);
+    }
 }
 
-fn paint_main(dc: HDC, hwnd: HWND, w: i32, h: i32) {
-    solid(dc, [0, 0, w, h], C_BG);
-    let (fonts, open, mode, talk_keys, card) = with_ui(|ui| {
+/// Put `text` on the Windows clipboard as Unicode text.
+fn clipboard_set(text: &str) -> bool {
+    use windows::Win32::Foundation::GlobalFree;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    // SAFETY: plain Win32 clipboard and global-memory calls; the system copies
+    // the buffer in SetClipboardData and owns the handle on success.
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(h);
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(h));
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
+        let _ = GlobalUnlock(h);
+        let ok = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(h.0))).is_ok();
+        if !ok {
+            let _ = GlobalFree(Some(h));
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Answer actions under the task card (Copy / Insert / Dismiss).
+fn click_answer(ui: &mut Ui, x: i32, y: i32) {
+    let Some(answer) = ui.card.answer.clone() else {
+        return;
+    };
+    if in_rect(x, y, ACT_COPY) {
+        if clipboard_set(&answer) {
+            history(ui, "Answer copied to the clipboard.");
+        } else {
+            history(ui, "Could not copy the answer to the clipboard.");
+        }
+    } else if in_rect(x, y, ACT_INSERT) {
+        if ui.card.is_active() {
+            history(ui, "Wait for the task to finish before inserting its answer.");
+        } else {
+            let _ = ui.worker.send(ToWorker::InsertAnswer(answer));
+        }
+    } else if in_rect(x, y, ACT_DISMISS) {
+        ui.card.dismiss_answer();
+        card_changed(ui);
+    }
+}
+
+fn paint_main(dc: HDC, hwnd: HWND, _w: i32, _h: i32) {
+    // Design-space size; clipped to the window's physical rect.
+    solid(dc, [0, 0, WIN_W, H_SETTINGS], C_BG);
+    let (fonts, open, mode, talk_keys, card, demo_model) = with_ui(|ui| {
         (
             ui.fonts,
             ui.settings_open,
             ui.settings.mode,
             ui.talk_keys.clone(),
             ui.card.clone(),
+            ui.settings.model == app::DEMO_MODEL,
         )
     })
     .unwrap_or_else(|| {
@@ -2438,6 +2717,7 @@ fn paint_main(dc: HDC, hwnd: HWND, w: i32, h: i32) {
             Mode::Background,
             "Ctrl+Space".to_string(),
             app::CardModel::default(),
+            false,
         )
     });
 
@@ -2495,16 +2775,16 @@ fn paint_main(dc: HDC, hwnd: HWND, w: i32, h: i32) {
     // Segmented mode control, its description, and the divider above the card.
     rr(dc, [16, 120, 408, 34], 10, C_TRACK, None);
     text(dc, mode_help(mode), [18, 162, 404, 22], C_SUB, fonts.small, TXT_L);
-    solid(dc, [0, 196, w, 1], C_HAIR);
+    solid(dc, [0, 196, WIN_W, 1], C_HAIR);
 
     // "Now" and the task card (title row with the Stop pill, steps, notes).
     text(dc, "Now", [18, 213, 120, 20], C_MUTED, fonts.caption, TXT_L);
     rr(dc, CARD_R, 12, C_CARD, None);
-    paint_card(dc, &fonts, &card, &talk_keys);
+    paint_card(dc, &fonts, &card, &talk_keys, demo_model);
 
     // Settings sheet (gear): fields, switches, Save.
     if open {
-        solid(dc, [0, 488, w, 1], C_HAIR);
+        solid(dc, [0, 488, WIN_W, 1], C_HAIR);
         text(dc, "Task model", [20, 498, 250, 16], C_MUTED, fonts.tiny, TXT_L);
         rr(dc, [20, 516, 254, 30], 8, C_FIELD, Some(C_FIELD_BORDER));
         text(
@@ -2537,7 +2817,14 @@ fn draw_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
     let id = dis.CtlID as i32;
     let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
     let r = dis.rcItem;
-    let (x, y, w, h) = (r.left, r.top, r.right - r.left, r.bottom - r.top);
+    // Owner-drawn buttons get physical pixels; draw in design pixels (helpers scale).
+    let s = ui_scale();
+    let (x, y, w, h) = (
+        (r.left as f32 / s).round() as i32,
+        (r.top as f32 / s).round() as i32,
+        ((r.right - r.left) as f32 / s).round() as i32,
+        ((r.bottom - r.top) as f32 / s).round() as i32,
+    );
     let dc = dis.hDC;
     let behind = if (ID_MODE_BASE..ID_MODE_BASE + 4).contains(&id) {
         C_TRACK
@@ -2549,13 +2836,7 @@ fn draw_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
     // SAFETY: our own button DC; paint the parent's surface behind the rounded shape.
     unsafe {
         let b = CreateSolidBrush(behind);
-        let rc = RECT {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        };
-        FillRect(dc, &rc, b);
+        FillRect(dc, &r, b);
         let _ = DeleteObject(b.into());
     }
     match id {
@@ -2730,8 +3011,14 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             if lp.0 != 0 {
                 // SAFETY: Windows passes a valid MINMAXINFO for this message.
                 let mmi = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
-                mmi.ptMinTrackSize = POINT { x: WIN_W, y: 400 };
-                mmi.ptMaxTrackSize = POINT { x: WIN_W, y: 800 };
+                mmi.ptMinTrackSize = POINT {
+                    x: px(WIN_W),
+                    y: px(400),
+                };
+                mmi.ptMaxTrackSize = POINT {
+                    x: px(WIN_W),
+                    y: px(800),
+                };
             }
             LRESULT(0)
         }
@@ -2743,7 +3030,7 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 let _ = GetCursorPos(&mut p);
                 let _ = ScreenToClient(h, &mut p);
             }
-            if p.y < 50 {
+            if p.y < px(50) {
                 LRESULT(HTCAPTION as isize)
             } else {
                 LRESULT(HTCLIENT as isize)
@@ -2824,10 +3111,7 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_TRAY => {
             match lp.0 as u32 {
-                WM_LBUTTONUP => {
-                    with_ui(note_front);
-                    toggle_main(h)
-                }
+                WM_LBUTTONUP => toggle_main(h),
                 WM_RBUTTONUP => tray_menu(h),
                 _ => {}
             }
@@ -2843,11 +3127,12 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 unsafe {
                     let _ = ShowWindow(item(h, ID_HINT), if empty { SW_SHOW } else { SW_HIDE });
                     let _ = ShowWindow(item(h, ID_SEND), if empty { SW_HIDE } else { SW_SHOWNA });
+                    let slot = scaled_rect([300, 60, 118, 40]);
                     let slot = RECT {
-                        left: 300,
-                        top: 60,
-                        right: 418,
-                        bottom: 100,
+                        left: slot[0],
+                        top: slot[1],
+                        right: slot[0] + slot[2],
+                        bottom: slot[1] + slot[3],
                     };
                     let _ = InvalidateRect(Some(h), Some(&slot), false);
                     // A protected window can remain occluded to the compositor.
@@ -2864,10 +3149,15 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             }
             LRESULT(0)
         }
-        WM_LBUTTONDOWN
-            if (21..62).contains(&((lp.0 & 0xffff) as i32)) && (62..99).contains(&(((lp.0 >> 16) & 0xffff) as i32)) =>
-        {
-            with_ui(|ui| talk_start(ui, true));
+        WM_LBUTTONDOWN => {
+            let s = ui_scale();
+            let x = (((lp.0 & 0xffff) as i32) as f32 / s).round() as i32;
+            let y = ((((lp.0 >> 16) & 0xffff) as i32) as f32 / s).round() as i32;
+            if (21..62).contains(&x) && (62..99).contains(&y) {
+                with_ui(|ui| talk_start(ui, true));
+            } else {
+                with_ui(|ui| click_answer(ui, x, y));
+            }
             LRESULT(0)
         }
         WM_HOTKEY if wp.0 as i32 == HOTKEY_TALK => {
@@ -2879,6 +3169,7 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 TIMER_TALK => with_ui(talk_poll),
                 TIMER_COUNTDOWN => with_ui(countdown_tick),
                 TIMER_CARD => with_ui(card_tick),
+                TIMER_FRONT => with_ui(sample_front),
                 TIMER_STATE => {
                     let result = with_ui(companion_tick);
                     if result.is_some() && unsafe { IsWindowVisible(h).as_bool() } {
@@ -3556,6 +3847,18 @@ fn run_inner() -> Result<(), String> {
         }
     }
     win::init()?;
+    // Scale the 440 px design (drawn for 125 % DPI) to this display's DPI;
+    // FREEFALL_UI_SCALE overrides it for UI previews.
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+    let mut scale = dpi as f32 / 120.0;
+    if let Ok(v) = std::env::var("FREEFALL_UI_SCALE") {
+        if let Ok(x) = v.trim().parse::<f32>() {
+            if (0.5..=3.0).contains(&x) {
+                scale = x;
+            }
+        }
+    }
+    win::aa::set_ui_scale(scale);
     // Keep the GDI+ guard alive until after the message loop; its Drop shuts GDI+ down.
     let _gdiplus = win::aa::startup().map_err(|e| format!("GDI+ startup failed ({e})"))?;
     let settings = load_settings();
@@ -3570,7 +3873,7 @@ fn run_inner() -> Result<(), String> {
         w!("FreefallMain"),
         "Freefall",
         WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
-        [CW_USEDEFAULT, 0, WIN_W, H_COMPACT],
+        [CW_USEDEFAULT, 0, px(WIN_W), px(H_COMPACT)],
         None,
     )?;
     // Rounded corners, a native hairline border and the dark frame; the shadow
@@ -3740,9 +4043,11 @@ fn run_inner() -> Result<(), String> {
             )
         });
     }
-    // SAFETY: a timer on our own window; hides transient companion states (Done, Error).
+    // SAFETY: timers on our own window; one hides transient companion states
+    // (Done, Error), the other remembers which app the user was in.
     unsafe {
         SetTimer(Some(main), TIMER_STATE, 500, None);
+        SetTimer(Some(main), TIMER_FRONT, 150, None);
     }
     if std::env::var_os("FREEFALL_UI_DEMO_TASK").is_some() {
         // UI preview only: the README's task card ("Search for Jev") without a session.

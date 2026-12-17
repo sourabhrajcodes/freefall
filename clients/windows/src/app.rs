@@ -81,6 +81,8 @@ pub enum ToWorker {
     Voice(Vec<u8>, Option<[f64; 2]>),
     /// Saved settings changed: a new session (and brain) on the next ask.
     Reconfigure(Settings),
+    /// Type the latest answer into the focused window (Answer card → Insert).
+    InsertAnswer(String),
     /// The window that was in front when the person asked (not Freefall's):
     /// the app Background mode works in when no Private app is set.
     Target(Option<isize>),
@@ -473,6 +475,17 @@ pub fn step_words(line: &str) -> String {
     }
 }
 
+/// The answer text of a finished `done "…"` line, if the line is one.
+fn done_answer(line: &str) -> Option<String> {
+    match lines::parse(line) {
+        Ok(Line::NoInput { verb }) if verb == "done" => {
+            let text = step_words(line);
+            (!text.is_empty()).then_some(text)
+        }
+        _ => None,
+    }
+}
+
 /// One step of the running task on the task card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepStatus {
@@ -509,6 +522,9 @@ pub struct CardModel {
     pub ended: Option<std::time::Instant>,
     pub steps: Vec<CardStep>,
     pub notes: Vec<String>,
+    /// The latest answer for the Answer actions (Copy / Insert / Dismiss): a
+    /// `say` reply or a finished `done "…"` summary.
+    pub answer: Option<String>,
 }
 
 fn wait_left(until: Instant, now: Instant) -> u64 {
@@ -537,6 +553,7 @@ impl CardModel {
                 if fresh {
                     self.steps.clear();
                     self.notes.clear();
+                    self.answer = None;
                     self.task_id = Some(t.task_id.clone());
                     self.started = Some(now);
                     self.ended = None;
@@ -590,6 +607,11 @@ impl CardModel {
     pub fn apply_step_done(&mut self, ev: &StepEvent) {
         let status = if ev.ok { StepStatus::Done } else { StepStatus::Failed };
         let seconds = (ev.ms > 0.0).then(|| ev.ms / 1000.0);
+        if ev.ok
+            && let Some(answer) = done_answer(&ev.line)
+        {
+            self.answer = Some(answer);
+        }
         if let Some(s) = self.steps.iter_mut().find(|s| s.id == ev.cmd_id) {
             s.ok = ev.ok;
             s.error = ev.error.clone();
@@ -688,9 +710,19 @@ impl CardModel {
         }
     }
 
-    /// A reply from the brain becomes a note on the card.
+    /// A reply from the brain becomes the card's answer and a note.
     pub fn apply_say(&mut self, text: &str) {
+        let answer = text.trim();
+        if !answer.is_empty() {
+            self.answer = Some(answer.to_string());
+        }
         self.apply_note(text);
+    }
+
+    /// The person dismissed the answer: Copy / Insert actions are hidden until
+    /// the next reply (the step and notes stay on the card).
+    pub fn dismiss_answer(&mut self) {
+        self.answer = None;
     }
 
     /// Add a note, keeping only the newest few.
@@ -785,6 +817,7 @@ impl CardModel {
             started: Some(started),
             ended: None,
             notes: Vec::new(),
+            answer: None,
             steps: vec![
                 step(
                     "c1",
@@ -1661,5 +1694,39 @@ mod tests {
         let latest = card.steps.iter().find(|s| s.id == "c5").unwrap();
         assert_eq!(latest.status, StepStatus::Failed);
         assert_eq!(latest.error.as_deref(), Some("Not confirmed"));
+    }
+
+    #[test]
+    fn answers_come_from_say_and_finished_done_steps_and_can_be_dismissed() {
+        let t0 = Instant::now();
+        let mut card = CardModel::default();
+        card.apply_task(&task_update("t1", "active", "Explain"), t0);
+        card.apply_say("  It is in the second folder.  ");
+        assert_eq!(card.answer.as_deref(), Some("It is in the second folder."));
+        assert_eq!(
+            card.notes.last().map(String::as_str),
+            Some("It is in the second folder.")
+        );
+        card.dismiss_answer();
+        assert_eq!(card.answer, None);
+        assert_eq!(card.notes.len(), 1, "dismissing keeps the note");
+
+        card.apply_step_done(&step_event(
+            "c1",
+            r#"done "Check the results""#,
+            StepPhase::Finished,
+            true,
+            None,
+            200.0,
+        ));
+        assert_eq!(card.answer.as_deref(), Some("Check the results"));
+        card.apply_step_done(&step_event("c2", "click 10 10", StepPhase::Finished, true, None, 100.0));
+        assert_eq!(
+            card.answer.as_deref(),
+            Some("Check the results"),
+            "other steps keep the answer"
+        );
+        card.apply_task(&task_update("t2", "active", "Next task"), t0 + Duration::from_secs(1));
+        assert_eq!(card.answer, None, "a fresh task clears the answer");
     }
 }

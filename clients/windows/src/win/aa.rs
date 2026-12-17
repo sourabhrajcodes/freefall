@@ -4,11 +4,34 @@
 //! Call `startup()` once before creating windows and keep its guard alive until
 //! after the message loop; its Drop calls GdiplusShutdown. Colours are 0xRRGGBB
 //! (not Win32 COLORREF); radius is the real corner radius, in pixels.
-use std::{ffi::c_void, ptr::null_mut};
+use std::{
+    ffi::c_void,
+    ptr::null_mut,
+    sync::atomic::{AtomicU32, Ordering},
+};
 use windows::Win32::Graphics::Gdi::HDC;
 
 type P = *mut c_void;
 type Status = Result<(), i32>;
+
+/// Design-pixel → physical-pixel scale, set once at startup from the window
+/// DPI: 1.0 at 125 % DPI (where the 440 px layout was designed), 0.8 at 100 %,
+/// 1.2 at 150 %. The HDC helpers below take design coordinates and scale them.
+static UI_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+pub fn ui_scale() -> f32 {
+    f32::from_bits(UI_SCALE_BITS.load(Ordering::Relaxed))
+}
+
+pub fn set_ui_scale(scale: f32) {
+    if scale.is_finite() && scale > 0.0 {
+        UI_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+    }
+}
+
+fn sc(v: f32) -> f32 {
+    v * ui_scale()
+}
 
 #[repr(C)]
 struct Input {
@@ -105,7 +128,7 @@ unsafe fn paint(dc: HDC, fill: u32, border: Option<u32>, build: impl FnOnce(P) -
         let brush = Owned(ptr, GdipDeleteBrush);
         check(GdipFillPath(g.0, brush.0, path.0))?;
         if let Some(rgb) = border {
-            check(GdipCreatePen1(argb(rgb), 1.0, PIXEL, &mut ptr))?;
+            check(GdipCreatePen1(argb(rgb), ui_scale().max(1.0), PIXEL, &mut ptr))?;
             let pen = Owned(ptr, GdipDeletePen);
             check(GdipDrawPath(g.0, pen.0, path.0))?;
         }
@@ -134,10 +157,11 @@ pub unsafe fn rr_aa(
     let tiny = w == 1 || h == 1;
     let fill = if tiny { border_rgb.unwrap_or(fill_rgb) } else { fill_rgb };
     let border = if tiny { None } else { border_rgb };
+    let s = ui_scale();
     let inset = if border.is_some() { 0.5 } else { 0.0 };
-    let (x, y) = (x as f32 + inset, y as f32 + inset);
-    let (w, h) = (w as f32 - 2.0 * inset, h as f32 - 2.0 * inset);
-    let d = (2.0 * (radius as f32 - inset)).clamp(0.0, w.min(h));
+    let (x, y) = ((x as f32 + inset) * s, (y as f32 + inset) * s);
+    let (w, h) = ((w as f32 - 2.0 * inset) * s, (h as f32 - 2.0 * inset) * s);
+    let d = (2.0 * (radius as f32 - inset) * s).clamp(0.0, w.min(h));
     unsafe {
         paint(dc, fill, border, |p| {
             if d == 0.0 {
@@ -165,10 +189,11 @@ pub unsafe fn circle_aa(dc: HDC, cx: i32, cy: i32, r: i32, fill_rgb: u32) -> Sta
     if r <= 0 {
         return Ok(());
     }
-    let r = r as f32;
+    let s = ui_scale();
+    let (cx, cy, r) = (cx as f32 * s, cy as f32 * s, r as f32 * s);
     unsafe {
         paint(dc, fill_rgb, None, |p| {
-            check(GdipAddPathEllipse(p, cx as f32 - r, cy as f32 - r, 2.0 * r, 2.0 * r))
+            check(GdipAddPathEllipse(p, cx - r, cy - r, 2.0 * r, 2.0 * r))
         })
     }
 }
@@ -306,7 +331,7 @@ pub unsafe fn rr_alpha_aa(dc: HDC, x: f32, y: f32, w: f32, h: f32, radius: f32, 
         let Some(g) = graphics_aa(dc)? else {
             return Ok(());
         };
-        let path = round_path_owned(x, y, w, h, radius)?;
+        let path = round_path_owned(sc(x), sc(y), sc(w), sc(h), sc(radius))?;
         let brush = brush_new(argb)?;
         check(GdipFillPath(g.0, brush.0, path.0))
     }
@@ -324,7 +349,7 @@ pub unsafe fn stroke_circle_aa(dc: HDC, cx: f32, cy: f32, r: f32, width: f32, ar
         let Some(g) = graphics_aa(dc)? else {
             return Ok(());
         };
-        stroke_circle_g(g.0, cx, cy, r, width, argb)
+        stroke_circle_g(g.0, sc(cx), sc(cy), sc(r), sc(width), argb)
     }
 }
 
@@ -341,7 +366,7 @@ pub unsafe fn line_aa(dc: HDC, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, a
         let Some(g) = graphics_aa(dc)? else {
             return Ok(());
         };
-        line_g(g.0, x1, y1, x2, y2, width, argb, round)
+        line_g(g.0, sc(x1), sc(y1), sc(x2), sc(y2), sc(width), argb, round)
     }
 }
 
@@ -359,9 +384,15 @@ pub unsafe fn polyline_aa(dc: HDC, pts: &[(f32, f32)], width: f32, argb: u32, ro
         };
         let path = path_new()?;
         for seg in pts.windows(2) {
-            check(GdipAddPathLine(path.0, seg[0].0, seg[0].1, seg[1].0, seg[1].1))?;
+            check(GdipAddPathLine(
+                path.0,
+                sc(seg[0].0),
+                sc(seg[0].1),
+                sc(seg[1].0),
+                sc(seg[1].1),
+            ))?;
         }
-        let pen = pen_new(argb, width)?;
+        let pen = pen_new(argb, sc(width))?;
         if round {
             check(GdipSetPenStartCap(pen.0, 2))?;
             check(GdipSetPenEndCap(pen.0, 2))?;
@@ -394,7 +425,7 @@ pub unsafe fn arc_aa(
         let Some(g) = graphics_aa(dc)? else {
             return Ok(());
         };
-        arc_g(g.0, cx, cy, r, start_deg, sweep_deg, width, argb, round)
+        arc_g(g.0, sc(cx), sc(cy), sc(r), start_deg, sweep_deg, sc(width), argb, round)
     }
 }
 
@@ -406,8 +437,9 @@ pub unsafe fn gear_aa(dc: HDC, cx: i32, cy: i32, radius: i32, rgb: u32) -> Statu
     if radius <= 0 {
         return Ok(());
     }
-    let rad = radius as f32;
-    let (fx, fy) = (cx as f32, cy as f32);
+    let s = ui_scale();
+    let rad = radius as f32 * s;
+    let (fx, fy) = (cx as f32 * s, cy as f32 * s);
     let color = argb(rgb);
     let outer_w = (rad * 0.20).clamp(1.6, 2.1);
     let inner_w = (rad * 0.13).clamp(1.1, 1.5);
@@ -446,6 +478,8 @@ pub unsafe fn mic_aa(dc: HDC, cx: f32, cy: f32, h: f32, rgb: u32) -> Status {
         return Ok(());
     }
     let color = argb(rgb);
+    let s = ui_scale();
+    let (cx, cy, h) = (cx * s, cy * s, h * s);
     let sw = (h * 0.11).max(1.0);
     let cw = h * 0.42;
     let (arc_y, arc_r) = (cy - h * 0.02, h * 0.33);
@@ -481,8 +515,10 @@ pub unsafe fn leaf_aa(dc: HDC, cx: i32, cy: i32, size: i32, fill_rgb: u32, shine
     if size <= 0 {
         return Ok(());
     }
-    let s = size as f32;
-    let (ox, oy) = (cx as f32 - s * 0.5, cy as f32 - s * 0.5);
+    let scale = ui_scale();
+    let s = size as f32 * scale;
+    let (cx, cy) = (cx as f32 * scale, cy as f32 * scale);
+    let (ox, oy) = (cx - s * 0.5, cy - s * 0.5);
     let px = |u: f32| ox + u * s;
     let py = |v: f32| oy + v * s;
     let (lcx, lcy, lr) = (px(0.5844), py(0.5584), 0.3855 * s);
@@ -527,13 +563,7 @@ pub unsafe fn leaf_aa(dc: HDC, cx: i32, cy: i32, size: i32, fill_rgb: u32, shine
         let brush = brush_new(argb(fill_rgb))?;
         check(GdipFillPath(g.0, brush.0, path.0))?;
         if shine_rgb != 0 {
-            let petal = petal_path(
-                cx as f32 - 0.069 * s,
-                cy as f32 - 0.065 * s,
-                0.162 * s,
-                0.114 * s,
-                -40.0,
-            )?;
+            let petal = petal_path(cx - 0.069 * s, cy - 0.065 * s, 0.162 * s, 0.114 * s, -40.0)?;
             let shine = brush_new(0x6600_0000 | (shine_rgb & 0x00ff_ffff))?;
             check(GdipFillPath(g.0, shine.0, petal.0))?;
         }
