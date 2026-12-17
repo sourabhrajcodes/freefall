@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Pure logic for starting the local brain from the app: which provider spec,
@@ -78,15 +79,26 @@ public enum BrainLaunch {
         return out
     }
 
-    /// Environment for the brain the app starts: the app's own environment,
-    /// plus the Keychain keys (child process only; never arguments, files or
-    /// the WebSocket), plus the key names (never values) so the brain can say
-    /// where its key came from, plus the exit-with-app switch: the brain quits
-    /// when the app closes its stdin, so a crashed app never leaves a brain
-    /// with stale keys behind.
+    /// A model API key the app's own environment may carry (exported in a
+    /// shell the app was opened from, or set with launchctl): any `*_API_KEY`
+    /// and every Keychain account name, in any case (public #1220).
+    static func isInheritedAPIKeyEnv(_ name: String) -> Bool {
+        let upper = name.uppercased()
+        return upper.hasSuffix("_API_KEY") || keyAccounts.contains(upper)
+    }
+
+    /// Environment for the brain the app starts: the app's own environment
+    /// without inherited model API keys (public #1220: the app names only the
+    /// companies whose key is saved in it, so only those keys may reach its
+    /// brain), plus the Keychain keys (child process only; never arguments,
+    /// files or the WebSocket), plus the key names (never values) so the brain
+    /// can say where its key came from, plus the exit-with-app switch: the
+    /// brain quits when the app closes its stdin, so a crashed app never
+    /// leaves a brain with stale keys behind. A brain started by hand keeps
+    /// its own environment; this is only the app's launch.
     public static func childEnvironment(base: [String: String], keys: [String: String],
                                         ownerToken: String? = nil) -> [String: String] {
-        var env = base
+        var env = base.filter { !isInheritedAPIKeyEnv($0.key) }
         env.removeValue(forKey: ownerTokenEnv)  // only the token made for this launch
         let given = keys.filter { !$0.value.isEmpty }
         for (k, v) in given { env[k] = v }
@@ -109,6 +121,42 @@ public enum BrainLaunch {
     public static func newOwnerToken() -> String {
         var rng = SystemRandomNumberGenerator()  // the system CSPRNG
         return (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &rng)) }.joined()
+    }
+
+    /// Who signs an owner proof. The two labels keep the app's proof from
+    /// being replayed as the brain's (src/freefall/server/__init__.py).
+    public enum OwnerRole: String, Sendable {
+        case app = "freefall owner app\n"
+        case brain = "freefall owner brain\n"
+    }
+
+    /// hex HMAC-SHA256(token, role + nonce). The token never crosses the
+    /// socket: the app sends a fresh nonce and its proof in session.create,
+    /// and opens nothing to a brain whose session.created lacks the brain's.
+    public static func ownerProof(token: String, role: OwnerRole, nonce: String) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data((role.rawValue + nonce).utf8),
+                                                  using: SymmetricKey(data: Data(token.utf8)))
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// What the app says when another program holds the port of the brain it
+    /// would start. That program gets no session.
+    public static func foreignListenerNote(url: String) -> String {
+        let place = localEndpoint(url).map { "port \($0.port)" } ?? "the brain's port"
+        return "Another program is using \(place), so Freefall did not connect to it. Quit that program, "
+            + "or to use a brain you started yourself, turn off Start the brain automatically in Settings > Brain."
+    }
+
+    /// What the app says when auto-start is on but the brain it started is
+    /// not there to prove itself; it opens no session then.
+    public static let ownBrainMissingNote = "The brain Freefall started is not running, so Freefall did not connect. Retry, "
+        + "or to use a brain you started yourself, turn off Start the brain automatically in Settings > Brain."
+
+    /// Constant-time comparison of two proofs.
+    public static func proofsMatch(_ a: String, _ b: String) -> Bool {
+        let x = Array(a.utf8), y = Array(b.utf8)
+        guard x.count == y.count else { return false }
+        return zip(x, y).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
     }
 
     /// In-memory fingerprint of the keys a brain was started with, so a

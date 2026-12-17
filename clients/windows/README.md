@@ -12,9 +12,14 @@ freefall-windows --fake ...      # fake backends, any OS: nothing captured or to
 
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
-running instance of that app (pid plus process creation time). The client
-prints what it shares before the first frame, and Windows draws its yellow
-capture border around it while the run lasts. Esc twice stops everything.
+running instance of that app (pid plus process creation time). Background
+mode needs `--private APP`: it only acts on the bound app, and a full-screen
+session binds none. The client prints what it shares before the first
+frame, and Windows draws its yellow capture border around it while the run
+lasts. `--private WindowsTerminal` is refused: its tabs can hold other
+programs, so the agent could see or type into the wrong one. Start a shell in
+a console window of its own (`conhost.exe powershell`) and name the shell.
+Esc twice stops everything.
 
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
@@ -90,7 +95,7 @@ model never sees them. Frames are sent only while a task runs.
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
 | Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
-| Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause (one burst lost and repeated characters in Windows 11 Notepad, public #939), shorter for lines over 801 characters so all pauses of a line stay within 12 s (6 ms at the 2,000-character cap); before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
+| Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
 
@@ -140,16 +145,15 @@ appeared in any tree, every read and frame was the fixture's, a full-screen
 frame is a JPEG of the primary display, and the hooks turn the user's Esc
 twice into a stop while ignoring the agent's own tagged Esc.
 
-## What has never run on real Windows
+## Windows CI coverage
 
-Everything under `src/win/`, the fixture app and `tests/e2e_windows.rs` have
-only been type-checked (`make check-windows`); there was no Windows machine
-and the `windows-latest` CI job is waiting on GitHub Actions billing. The
-first run there is the real test of: capture (monitor and per-window, the
-first-frame wait, resize handling), the WIC JPEG settings, the UIA cache
-request and pattern calls, posted background messages, SendInput, the hooks,
-the fixture's element numbering, and the MSI. The OS-neutral modules listed
-above are fully tested on macOS.
+The [CI workflow](../../.github/workflows/ci.yml) runs Clippy and the Rust
+client tests on a Windows runner, then the desktop end-to-end tests against
+the fixture app: capture, UI Automation and the hooks. The separate `msi` job
+builds the installer, then installs, checks and removes it.
+
+Try the release on your own setup and report differences, especially for
+particular apps, Windows versions and display configurations.
 
 ## Packaging
 
@@ -157,7 +161,23 @@ above are fully tested on macOS.
 the release client in `bin\` (added to PATH), the python.org Windows
 embeddable Python in `brain\python\` (version and SHA-256 pinned in the
 script), the brain and its dependencies next to it, `freefall-brain.cmd`
-to start it on loopback, and `freefall.cmd`, the Start menu entry.
+to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
+`bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
+folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
+and `freefall-windows` both work by name in a new terminal (public #1105).
+
+- **Started by hand.** `freefall-windows` run from a terminal, without
+  `--fake`, starts the bundled brain itself when nothing listens at `--brain`
+  (public #1213: it used to stop at "connection refused"). It finds the brain
+  one folder above its own `bin\` (`brain\python\python.exe`), runs it the
+  way `freefall-brain.cmd` does on the `--brain` port, waits up to a minute
+  for it to listen, prints its notes (a missing model key, for one), and
+  stops it when the run ends; the brain also exits when the client's pipe to
+  it closes. If the brain exits before it listens, never listens, or dies
+  during the run, the error ends with the brain's own output, one `brain:`
+  line each. A brain that already listens is used as is. `--fake` never
+  starts one (it is the Start menu entry's check), and a client outside an
+  install adds how to start a brain to "cannot reach the brain".
 
 - **What a user sees.** The installer shows the license, its progress and a
   last page that says where Freefall was installed and that it is in the
@@ -176,7 +196,9 @@ to start it on loopback, and `freefall.cmd`, the Start menu entry.
   `packaging/check-msi.ps1` on the runner after the build. It installs the
   MSI silently and checks the Apps and features entry (name, version,
   publisher, uninstall command), the Start menu entry and its target, the
-  installed files, and that the installed brain imports. Then it uninstalls
+  installed files, that the installed brain imports, and, with the PATH a
+  new terminal gets, that `freefall-brain.cmd` and `freefall-windows` are
+  found by name and the brain starts by name. Then it uninstalls
   and checks that the entry, the Start menu entry and the folder are gone.
 
 - **Signed Python.** Windows Smart App Control, which runs only signed or
