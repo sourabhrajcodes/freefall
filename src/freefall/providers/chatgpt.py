@@ -243,8 +243,12 @@ def _store_codex_uncached() -> str | None:
     try:
         result = subprocess.run(
             [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, timeout=15, check=True, creationflags=subprocess.CREATE_NO_WINDOW,
-            cwd=system.value, env={"SystemRoot": str(Path(system.value).parent), "PATH": system.value},
+            capture_output=True,
+            timeout=15,
+            check=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            cwd=system.value,
+            env={"SystemRoot": str(Path(system.value).parent), "PATH": system.value},
         )
         root = result.stdout.decode("utf-8-sig").strip()
         if not root or not Path(root).is_absolute() or len(root.splitlines()) != 1:

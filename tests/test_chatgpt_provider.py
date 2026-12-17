@@ -180,23 +180,23 @@ def test_child_env_windows_keeps_required_vars_and_never_raises_without_systemro
     env = {
         "PATH": r"C:\Windows\System32",
         "SYSTEMROOT": r"C:\Windows",
-        "USERPROFILE": r"C:\Users\test",
-        "LOCALAPPDATA": r"C:\Users\test\AppData\Local",
+        "USERPROFILE": r"C:\work\test",
+        "LOCALAPPDATA": r"C:\work\test\AppData\Local",
         "OPENAI_API_KEY": "sk-test-not-for-codex-0000",
     }
     out = chatgpt.child_env(codex, env=env)
     assert out["PATH"].startswith(directory + os.pathsep)
     assert out["PATH"].split(os.pathsep) == [directory, os.path.join(r"C:\Windows", "System32")]
     assert out["SYSTEMROOT"] == r"C:\Windows"
-    assert out["USERPROFILE"] == r"C:\Users\test"
-    assert out["LOCALAPPDATA"] == r"C:\Users\test\AppData\Local"
+    assert out["USERPROFILE"] == r"C:\work\test"
+    assert out["LOCALAPPDATA"] == r"C:\work\test\AppData\Local"
     assert "OPENAI_API_KEY" not in out
     # Missing SYSTEMROOT anywhere must not raise KeyError.
     monkeypatch.delenv("SYSTEMROOT", raising=False)
-    minimal = chatgpt.child_env(codex, env={"PATH": r"C:\Windows\System32", "USERPROFILE": r"C:\Users\test"})
+    minimal = chatgpt.child_env(codex, env={"PATH": r"C:\Windows\System32", "USERPROFILE": r"C:\work\test"})
     assert minimal["PATH"].startswith(directory + os.pathsep)
     assert os.path.join(r"C:\Windows", "System32") in minimal["PATH"]
-    assert minimal["USERPROFILE"] == r"C:\Users\test"
+    assert minimal["USERPROFILE"] == r"C:\work\test"
 
 
 def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):

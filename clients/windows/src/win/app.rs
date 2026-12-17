@@ -23,15 +23,14 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
-    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, BitBlt,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
+    CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
     Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC, HFONT, InvalidateRect, LineTo,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MoveToEx, NULL_BRUSH,
-    OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, Rectangle, SRCCOPY, ScreenToClient, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, ValidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MoveToEx, NULL_BRUSH, OPAQUE, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, PS_SOLID, Rectangle, SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    TRANSPARENT, ValidateRect,
 };
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -48,9 +47,7 @@ use windows::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, EM_REPLACESEL, EM_SETSEL, ODS_SELECTED, ShowScrollBar,
-};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_REPLACESEL, EM_SETSEL, ODS_SELECTED, ShowScrollBar};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture, VK_CONTROL,
     VK_RETURN, VK_SPACE,
@@ -416,7 +413,9 @@ fn kill_on_close_job() -> Result<HANDLE, String> {
 /// Only a server we launch can guarantee the selected voice destination.
 fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi)) -> Result<Option<Brain>, String> {
     if brain_up() {
-        return Err("Another Freefall server is running. Close it before using the selected task and speech models.".into());
+        return Err(
+            "Another Freefall server is running. Close it before using the selected task and speech models.".into(),
+        );
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let (python, args) = app::brain_launch(&exe, &settings.model, &|k| std::env::var(k).ok(), &|p| p.exists())
@@ -802,7 +801,12 @@ fn confirm_provider(ui: &mut Ui) -> bool {
     if !ui.settings.needs_disclosure() || ui.session_consent.as_ref() == Some(&provider) {
         return true;
     }
-    if message_box(ui.main, &ui.settings.disclosure_text(), MB_OKCANCEL | MB_ICONINFORMATION) != IDOK {
+    if message_box(
+        ui.main,
+        &ui.settings.disclosure_text(),
+        MB_OKCANCEL | MB_ICONINFORMATION,
+    ) != IDOK
+    {
         return false;
     }
     ui.session_consent = Some(provider.clone());
@@ -827,7 +831,9 @@ fn cancel_talk(ui: &mut Ui) {
     if let Some(stop) = ui.talking.take() {
         stop.store(true, Ordering::Relaxed);
     }
-    unsafe { let _ = KillTimer(Some(ui.main), TIMER_TALK); }
+    unsafe {
+        let _ = KillTimer(Some(ui.main), TIMER_TALK);
+    }
     ui.released = None;
     ui.talk_overlay = false;
     ui.talk_until = None;
@@ -851,7 +857,13 @@ fn talk_start(ui: &mut Ui, mouse: bool) {
     }
     note_front(ui);
     if !mic_held(mouse) {
-        append_history(ui.main, &format!("Ready. Hold {} or the mic icon while speaking. Release to send.", ui.talk_keys));
+        append_history(
+            ui.main,
+            &format!(
+                "Ready. Hold {} or the mic icon while speaking. Release to send.",
+                ui.talk_keys
+            ),
+        );
         set_companion(ui, "Paused", "Hold mic to talk".into(), Some(3.0));
         return;
     }
@@ -877,7 +889,9 @@ fn talk_poll(ui: &mut Ui) {
     if mic_held(ui.mic_mouse) {
         return;
     }
-    unsafe { let _ = KillTimer(Some(ui.main), TIMER_TALK); }
+    unsafe {
+        let _ = KillTimer(Some(ui.main), TIMER_TALK);
+    }
     if let Some(stop) = ui.talking.take() {
         ui.released = Some(cursor_point());
         stop.store(true, Ordering::Relaxed);
@@ -894,8 +908,13 @@ fn recorded(ui: &mut Ui, id: u64, result: Result<Vec<u8>, String>) {
     }
     let error = match result {
         Ok(pcm) if pcm.len() < 4800 => "Hold the mic or talk keys while speaking, then release.".into(),
-        Ok(pcm) if pcm.chunks_exact(2).all(|s| i16::from_le_bytes([s[0],s[1]]).unsigned_abs() < 8) =>
-            "No microphone signal. Check mute and the Windows default input device.".into(),
+        Ok(pcm)
+            if pcm
+                .chunks_exact(2)
+                .all(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() < 8) =>
+        {
+            "No microphone signal. Check mute and the Windows default input device.".into()
+        }
         Ok(pcm) => {
             if !confirm_provider(ui) {
                 cancel_talk(ui);
@@ -933,6 +952,7 @@ fn wide(s: &str) -> HSTRING {
     HSTRING::from(s)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn control(
     parent: HWND,
     class: PCWSTR,
@@ -1085,7 +1105,9 @@ fn rebuild_modes(h: HWND, drive_allowed: bool, fonts: &Fonts) {
 
 fn invalidate_modes(ui: &Ui) {
     // The mode description is painted by the parent.
-    unsafe { let _ = InvalidateRect(Some(ui.main), None, false); }
+    unsafe {
+        let _ = InvalidateRect(Some(ui.main), None, false);
+    }
     for i in 0..4 {
         let b = item(ui.main, ID_MODE_BASE + i);
         if !b.0.is_null() {
@@ -1142,9 +1164,19 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
         ID_HINT,
         fonts.body,
     );
-    control(h, w!("BUTTON"), "Send  ↵", BS_OWNERDRAW as u32 | WS_TABSTOP.0,
-        Default::default(), [304, 68, 104, 24], ID_SEND, fonts.button);
-    unsafe { let _ = ShowWindow(item(h, ID_SEND), SW_HIDE); }
+    control(
+        h,
+        w!("BUTTON"),
+        "Send  ↵",
+        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+        Default::default(),
+        [304, 68, 104, 24],
+        ID_SEND,
+        fonts.button,
+    );
+    unsafe {
+        let _ = ShowWindow(item(h, ID_SEND), SW_HIDE);
+    }
     // Stop pill in the task card's title row.
     control(
         h,
@@ -1193,9 +1225,16 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
         ID_KEY,
         fonts.small,
     );
-    let speech = control(h, w!("COMBOBOX"), "",
+    let speech = control(
+        h,
+        w!("COMBOBOX"),
+        "",
         CBS_DROPDOWN as u32 | CBS_AUTOHSCROLL as u32 | WS_TABSTOP.0 | WS_VSCROLL.0,
-        Default::default(), [20, 575, 254, 220], ID_SPEECH, fonts.small);
+        Default::default(),
+        [20, 575, 254, 220],
+        ID_SPEECH,
+        fonts.small,
+    );
     unsafe {
         for option in app::SPEECH_OPTIONS {
             let label = wide(option);
@@ -1203,8 +1242,16 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
         }
     }
     set_text(h, ID_SPEECH, &s.speech);
-    control(h, w!("EDIT"), "", es | ES_PASSWORD as u32 | WS_TABSTOP.0,
-        Default::default(), [292, 578, 120, 22], ID_SPEECH_KEY, fonts.small);
+    control(
+        h,
+        w!("EDIT"),
+        "",
+        es | ES_PASSWORD as u32 | WS_TABSTOP.0,
+        Default::default(),
+        [292, 578, 120, 22],
+        ID_SPEECH_KEY,
+        fonts.small,
+    );
     control(
         h,
         w!("EDIT"),
@@ -1245,11 +1292,29 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
         ID_SAVE,
         fonts.button,
     );
-    control(h, w!("BUTTON"), "Connect ChatGPT", BS_OWNERDRAW as u32 | WS_TABSTOP.0,
-        Default::default(), [20, 712, 212, 30], ID_CHATGPT, fonts.button);
+    control(
+        h,
+        w!("BUTTON"),
+        "Connect ChatGPT",
+        BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+        Default::default(),
+        [20, 712, 212, 30],
+        ID_CHATGPT,
+        fonts.button,
+    );
     // SAFETY: our own child controls; the settings sheet starts folded.
     unsafe {
-        for id in [ID_MODEL, ID_KEY, ID_PRIVATE, ID_DRIVE, ID_SPEAK, ID_SAVE, ID_CHATGPT, ID_SPEECH, ID_SPEECH_KEY] {
+        for id in [
+            ID_MODEL,
+            ID_KEY,
+            ID_PRIVATE,
+            ID_DRIVE,
+            ID_SPEAK,
+            ID_SAVE,
+            ID_CHATGPT,
+            ID_SPEECH,
+            ID_SPEECH_KEY,
+        ] {
             let _ = ShowWindow(item(h, id), SW_HIDE);
         }
     }
@@ -1274,7 +1339,17 @@ fn toggle_settings(ui: &mut Ui) {
             h,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        for id in [ID_MODEL, ID_KEY, ID_PRIVATE, ID_DRIVE, ID_SPEAK, ID_SAVE, ID_CHATGPT, ID_SPEECH, ID_SPEECH_KEY] {
+        for id in [
+            ID_MODEL,
+            ID_KEY,
+            ID_PRIVATE,
+            ID_DRIVE,
+            ID_SPEAK,
+            ID_SAVE,
+            ID_CHATGPT,
+            ID_SPEECH,
+            ID_SPEECH_KEY,
+        ] {
             let _ = ShowWindow(item(ui.main, id), if open { SW_SHOW } else { SW_HIDE });
         }
         let _ = InvalidateRect(Some(ui.main), None, true);
@@ -1331,7 +1406,9 @@ fn save_from_window(ui: &mut Ui) {
         set_text(ui.main, ID_KEY, "");
         append_history(ui.main, &format!("Key saved as {env} in Credential Manager."));
     }
-    if !voice_key.is_empty() && let Some(env) = app::speech_key(&speech) {
+    if !voice_key.is_empty()
+        && let Some(env) = app::speech_key(&speech)
+    {
         if let Err(e) = write_key(&env, &voice_key) {
             append_history(ui.main, &e);
             return;
@@ -1363,7 +1440,14 @@ fn save_from_window(ui: &mut Ui) {
         rebuild_modes(ui.main, ui.settings.drive_allowed, &ui.fonts);
     }
     invalidate_modes(ui);
-    append_history(ui.main, &format!("Saved. Tasks use {}. Speech uses {}.", ui.settings.model, ui.settings.speech_model()));
+    append_history(
+        ui.main,
+        &format!(
+            "Saved. Tasks use {}. Speech uses {}.",
+            ui.settings.model,
+            ui.settings.speech_model()
+        ),
+    );
 }
 
 fn message_box(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
@@ -1436,9 +1520,7 @@ fn on_command(ui: &mut Ui, id: i32, code: u32) {
             std::thread::spawn(move || {
                 use std::os::windows::process::CommandExt;
                 let exe = std::env::current_exe().ok();
-                let py = exe.and_then(|e| {
-                    app::brain_python(&e, &|k| std::env::var(k).ok(), &|p| p.exists())
-                });
+                let py = exe.and_then(|e| app::brain_python(&e, &|k| std::env::var(k).ok(), &|p| p.exists()));
                 let code = py.and_then(|(python, isolated)| {
                     let args: &[&str] = if isolated {
                         &["-I", "-B", "-m", "freefall.windows_chatgpt"]
@@ -1586,7 +1668,10 @@ fn cursor_point() -> Option<[f64; 2]> {
 
 /// Place the 220x120 companion window so the leaf sits just above `at`.
 fn place_overlay(ui: &Ui, at: [f64; 2]) {
-    let area = work_area_at(POINT { x: at[0] as i32, y: at[1] as i32 });
+    let area = work_area_at(POINT {
+        x: at[0] as i32,
+        y: at[1] as i32,
+    });
     // SAFETY: our own layered window.
     unsafe {
         let x = (at[0] as i32 - 110).clamp(area.left + 4, (area.right - 224).max(area.left + 4));
@@ -1684,9 +1769,8 @@ fn drain_worker(ui: &mut Ui) {
                 // its transcript, worker chatter (Starting the brain, Connected,
                 // Listening) must not replace the talk status or hide the companion.
                 let holding = ui.talking.is_some() && !task_state;
-                let transcribing = ui.talk_overlay
-                    && matches!(ui.talk_until, Some(until) if Instant::now() < until)
-                    && !task_state;
+                let transcribing =
+                    ui.talk_overlay && matches!(ui.talk_until, Some(until) if Instant::now() < until) && !task_state;
                 if !holding && !transcribing {
                     set_text(ui.main, ID_STATUS, &shown);
                     ui.talk_overlay = false;
@@ -1730,16 +1814,22 @@ fn drain_worker(ui: &mut Ui) {
             }
             ToUi::Line(_) => {}
             ToUi::Point(at, line) => show_point(ui, at, line),
-            ToUi::Confirm {
-                summary,
-                until,
-                reply,
-            } => show_confirm(ui, summary, until, reply),
+            ToUi::Confirm { summary, until, reply } => show_confirm(ui, summary, until, reply),
             ToUi::Recorded(id, result) => recorded(ui, id, result),
             ToUi::ChatGptReady(code) => {
                 ui.checking_chatgpt = false;
-                set_text(ui.main, ID_CHATGPT, if code == 0 { "ChatGPT connected" } else { "Retry ChatGPT" });
-                unsafe { let _ = InvalidateRect(Some(item(ui.main, ID_CHATGPT)), None, false); }
+                set_text(
+                    ui.main,
+                    ID_CHATGPT,
+                    if code == 0 {
+                        "ChatGPT connected"
+                    } else {
+                        "Retry ChatGPT"
+                    },
+                );
+                unsafe {
+                    let _ = InvalidateRect(Some(item(ui.main, ID_CHATGPT)), None, false);
+                }
                 let message = match code {
                     0 => {
                         set_text(ui.main, ID_MODEL, app::CHATGPT_MODEL);
@@ -1766,8 +1856,12 @@ fn repaint_main(main: HWND) {
     use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
     // SAFETY: called on the owning thread with no Ui borrow held.
     unsafe {
-        let _ = RedrawWindow(Some(main), None, None,
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        let _ = RedrawWindow(
+            Some(main),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
     }
 }
 
@@ -1806,15 +1900,7 @@ fn toggle_main(main: HWND) {
         }
         let x = (area.right - w - 12).max(area.left + 8);
         let y = (area.bottom - h - 12).max(area.top + 8);
-        let _ = SetWindowPos(
-            main,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            0,
-            0,
-            SWP_NOSIZE,
-        );
+        let _ = SetWindowPos(main, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE);
         let _ = SetForegroundWindow(main);
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(item(main, ID_ASK)));
         repaint_main(main);
@@ -1914,8 +2000,12 @@ fn paint_main(dc: HDC, hwnd: HWND, w: i32, h: i32) {
     let status = get_text(hwnd, ID_STATUS).to_lowercase();
     let dot = if status.contains("waiting") || status.contains("idle") {
         C_AMBER
-    } else if status.contains("listen") || status.contains("transcrib") || status.contains("think")
-        || status.contains("work") || status.contains("starting") || status.contains("connected")
+    } else if status.contains("listen")
+        || status.contains("transcrib")
+        || status.contains("think")
+        || status.contains("work")
+        || status.contains("starting")
+        || status.contains("connected")
     {
         C_ACCENT
     } else if status.contains("done") {
@@ -1966,7 +2056,14 @@ fn paint_main(dc: HDC, hwnd: HWND, w: i32, h: i32) {
             small,
             TXT_C,
         );
-        text(dc, "Or hold the mic icon and release to send.", [28, 356, 384, 20], C_MUTED, tiny, TXT_C);
+        text(
+            dc,
+            "Or hold the mic icon and release to send.",
+            [28, 356, 384, 20],
+            C_MUTED,
+            tiny,
+            TXT_C,
+        );
     }
 
     // Settings sheet (gear): fields, switches, Save.
@@ -1974,12 +2071,26 @@ fn paint_main(dc: HDC, hwnd: HWND, w: i32, h: i32) {
         solid(dc, [0, 488, w, 1], C_HAIR);
         text(dc, "Task model", [20, 498, 250, 16], C_MUTED, tiny, TXT_L);
         rr(dc, [20, 516, 254, 30], 8, C_FIELD, Some(C_BORDER));
-        text(dc, "Speech to text  ·  Auto or choose", [20, 556, 254, 16], C_MUTED, tiny, TXT_L);
+        text(
+            dc,
+            "Speech to text  ·  Auto or choose",
+            [20, 556, 254, 16],
+            C_MUTED,
+            tiny,
+            TXT_L,
+        );
         for (y, title) in [(498, "Task API key"), (556, "Voice API key")] {
             text(dc, title, [284, y, 136, 16], C_MUTED, tiny, TXT_L);
             rr(dc, [284, y + 18, 136, 30], 8, C_FIELD, Some(C_BORDER));
         }
-        text(dc, "Private mode  ·  optional app name", [20, 614, 400, 16], C_MUTED, tiny, TXT_L);
+        text(
+            dc,
+            "Private mode  ·  optional app name",
+            [20, 614, 400, 16],
+            C_MUTED,
+            tiny,
+            TXT_L,
+        );
         rr(dc, [20, 632, 400, 30], 8, C_FIELD, Some(C_BORDER));
         solid(dc, [20, 700, 400, 1], C_HAIR);
         text(dc, "No API key", [240, 710, 94, 34], C_MUTED, tiny, TXT_C);
@@ -2003,7 +2114,12 @@ fn draw_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
     // SAFETY: our own button DC; paint the parent's surface behind the rounded shape.
     unsafe {
         let b = CreateSolidBrush(behind);
-        let rc = RECT { left: x, top: y, right: x + w, bottom: y + h };
+        let rc = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
         FillRect(dc, &rc, b);
         let _ = DeleteObject(b.into());
     }
@@ -2028,30 +2144,74 @@ fn draw_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
             rr(dc, [x, y, w, h], h / 2, fill, Some(C_BORDER));
             // Red square icon, then the label.
             rr(dc, [x + 15, y + (h - 10) / 2, 10, 10], 2, C_RED, None);
-            text(dc, &hwnd_text(dis.hwndItem), [x + 29, y, w - 37, h], C_TEXT, ui.fonts.button, TXT_L);
+            text(
+                dc,
+                &hwnd_text(dis.hwndItem),
+                [x + 29, y, w - 37, h],
+                C_TEXT,
+                ui.fonts.button,
+                TXT_L,
+            );
         }
         ID_SEND => {
-            rr(dc, [x, y, w, h], h / 2, if pressed { C_ACCENT_HOVER } else { C_ACCENT }, None);
-            text(dc, &hwnd_text(dis.hwndItem), [x, y, w, h], C_WHITE, ui.fonts.button, TXT_C);
+            rr(
+                dc,
+                [x, y, w, h],
+                h / 2,
+                if pressed { C_ACCENT_HOVER } else { C_ACCENT },
+                None,
+            );
+            text(
+                dc,
+                &hwnd_text(dis.hwndItem),
+                [x, y, w, h],
+                C_WHITE,
+                ui.fonts.button,
+                TXT_C,
+            );
         }
         ID_SAVE | ID_CHATGPT => {
             let fill = if pressed { C_PRESS } else { C_WHITE };
             rr(dc, [x, y, w, h], 8, fill, Some(C_BORDER));
-            text(dc, &hwnd_text(dis.hwndItem), [x, y, w, h], C_TEXT, ui.fonts.button, TXT_C);
+            text(
+                dc,
+                &hwnd_text(dis.hwndItem),
+                [x, y, w, h],
+                C_TEXT,
+                ui.fonts.button,
+                TXT_C,
+            );
         }
         id if (ID_MODE_BASE..ID_MODE_BASE + 4).contains(&id) => {
             let idx = (id - ID_MODE_BASE) as usize;
             let selected = app::modes(ui.settings.drive_allowed).get(idx).copied() == Some(ui.settings.mode);
             if selected {
-                rr(dc, [x, y, w, h], 8, if pressed { C_HOVER } else { C_SEL }, Some(C_BORDER));
-                text(dc, &hwnd_text(dis.hwndItem), [x, y, w, h], C_TEXT, ui.fonts.button, TXT_C);
+                rr(
+                    dc,
+                    [x, y, w, h],
+                    8,
+                    if pressed { C_HOVER } else { C_SEL },
+                    Some(C_BORDER),
+                );
+                text(
+                    dc,
+                    &hwnd_text(dis.hwndItem),
+                    [x, y, w, h],
+                    C_TEXT,
+                    ui.fonts.button,
+                    TXT_C,
+                );
             } else {
                 let fg = if pressed { C_TEXT } else { C_CHIP };
                 text(dc, &hwnd_text(dis.hwndItem), [x, y, w, h], fg, ui.fonts.button, TXT_C);
             }
         }
         ID_DRIVE | ID_SPEAK => {
-            let checked = if id == ID_DRIVE { ui.drive_checked } else { ui.speak_checked };
+            let checked = if id == ID_DRIVE {
+                ui.drive_checked
+            } else {
+                ui.speak_checked
+            };
             let cy = y + (h - 20) / 2;
             let track = if checked { C_ACCENT } else { C_TRACK_OFF };
             rr(dc, [x + 2, cy, 36, 20], 10, track, None);
@@ -2060,7 +2220,14 @@ fn draw_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
             unsafe {
                 let _ = win::aa::circle_aa(dc, kx + 8, cy + 10, 8, rgb(C_WHITE));
             }
-            text(dc, &hwnd_text(dis.hwndItem), [x + 46, y, w - 46, h], C_TEXT, ui.fonts.small, TXT_L);
+            text(
+                dc,
+                &hwnd_text(dis.hwndItem),
+                [x + 46, y, w - 46, h],
+                C_TEXT,
+                ui.fonts.small,
+                TXT_L,
+            );
         }
         _ => {}
     }
@@ -2214,7 +2381,12 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 unsafe {
                     let _ = ShowWindow(item(h, ID_HINT), if empty { SW_SHOW } else { SW_HIDE });
                     let _ = ShowWindow(item(h, ID_SEND), if empty { SW_HIDE } else { SW_SHOWNA });
-                    let slot = RECT { left: 300, top: 62, right: 414, bottom: 98 };
+                    let slot = RECT {
+                        left: 300,
+                        top: 62,
+                        right: 414,
+                        bottom: 98,
+                    };
                     let _ = InvalidateRect(Some(h), Some(&slot), false);
                     // A protected window can remain occluded to the compositor.
                     // Flush the dirty edit/button regions after EN_CHANGE returns.
@@ -2230,8 +2402,9 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             }
             LRESULT(0)
         }
-        WM_LBUTTONDOWN if (24..56).contains(&((lp.0 & 0xffff) as i32))
-            && (64..96).contains(&(((lp.0 >> 16) & 0xffff) as i32)) => {
+        WM_LBUTTONDOWN
+            if (24..56).contains(&((lp.0 & 0xffff) as i32)) && (64..96).contains(&(((lp.0 >> 16) & 0xffff) as i32)) =>
+        {
             with_ui(|ui| talk_start(ui, true));
             LRESULT(0)
         }
@@ -2315,13 +2488,33 @@ fn update_confirm_window(h: HWND, x: i32, y: i32) {
         s.stroke_round(ox + 0.75, oy + 0.75, 438.5, 54.5, 27.25, 1.0, 0x24000000);
         // Countdown: thick amber ring with a bold dark number.
         s.stroke_circle(ox + 30.0, oy + 28.0, 16.5, 3.4, 0xFFE5A83A);
-        s.text(&format!("{seconds}"), ox + 12.0, oy, 36.0, 56.0, 16.0, true, 1, 0xFF15171C);
+        s.text(
+            &format!("{seconds}"),
+            ox + 12.0,
+            oy,
+            36.0,
+            56.0,
+            16.0,
+            true,
+            1,
+            0xFF15171C,
+        );
         // "Press Search" bold, with "in N s" right after it (dynamic, so short
         // and long summaries both read naturally), clipped before the divider.
         s.text(&summary, ox + 58.0, oy, 150.0, 56.0, 18.0, true, 0, 0xFF15171C);
         let sw = s.measure(&summary, 18.0, true).min(150.0);
         let cx = (58.0 + sw + 14.0).min(216.0);
-        s.text(&format!("in {seconds} s"), ox + cx, oy, 74.0, 56.0, 17.0, false, 0, 0xFF4A4F59);
+        s.text(
+            &format!("in {seconds} s"),
+            ox + cx,
+            oy,
+            74.0,
+            56.0,
+            17.0,
+            false,
+            0,
+            0xFF4A4F59,
+        );
         // Divider, gray Cancel pill with bold label, orange Now.
         s.fill_round(ox + 296.0, oy + 16.0, 1.0, 24.0, 0.0, 0x30000000);
         s.fill_round(ox + 302.0, oy + 11.0, 72.0, 34.0, 17.0, 0x1F000000);
@@ -2347,10 +2540,7 @@ fn update_confirm_window(h: HWND, x: i32, y: i32) {
         if let Ok(hbm) = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) {
             std::ptr::copy_nonoverlapping(buf.as_ptr(), bits as *mut u32, buf.len());
             let old = SelectObject(mem, hbm.into());
-            let size = SIZE {
-                cx: CONF_W,
-                cy: CONF_H,
-            };
+            let size = SIZE { cx: CONF_W, cy: CONF_H };
             let dst = POINT { x, y };
             let src = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION {
@@ -2429,12 +2619,7 @@ extern "system" fn confirm_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let pos = LPARAM(((pt.y as isize) << 16) | (pt.x as usize as isize & 0xFFFF));
-                    SendMessageW(
-                        h,
-                        WM_NCLBUTTONDOWN,
-                        Some(WPARAM(HTCAPTION as usize)),
-                        Some(pos),
-                    );
+                    SendMessageW(h, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(pos));
                     let mut rc = RECT::default();
                     if GetWindowRect(h, &mut rc).is_ok() {
                         CONFIRM_POS.with(|c| c.set((rc.left, rc.top)));
@@ -2462,13 +2647,13 @@ extern "system" fn confirm_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
-
 const OVERLAY_W: i32 = 220;
 const OVERLAY_H: i32 = 120;
 
 /// Smooth radial glow composited over a premultiplied ARGB buffer:
 /// alpha = strength * (1 - d^2)^2, dithered before quantising (stable per
 /// pixel) so the 8-bit halo shows no visible bands. Premultiplied "over".
+#[allow(clippy::too_many_arguments)]
 fn paint_glow(buf: &mut [u32], w: usize, h: usize, cx: f32, cy: f32, radius: f32, rgb: u32, strength: f32) {
     let (cr, cg, cb) = (
         ((rgb >> 16) & 0xFF) as f32,
@@ -2885,7 +3070,8 @@ fn run_inner() -> Result<(), String> {
     // failing Ctrl+Space registration).
     // SAFETY: plain kernel/user calls; the mutex lives as long as the process.
     unsafe {
-        let _mutex = windows::Win32::System::Threading::CreateMutexW(None, false, w!("Local\\FreefallAppSingleInstance")).ok();
+        let _mutex =
+            windows::Win32::System::Threading::CreateMutexW(None, false, w!("Local\\FreefallAppSingleInstance")).ok();
         if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
             if let Ok(h) = FindWindowW(w!("FreefallMain"), PCWSTR::null()) {
                 if !h.0.is_null() {

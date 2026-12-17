@@ -155,9 +155,15 @@ impl Settings {
         let audio = if local_speech(voice) {
             format!("Audio is transcribed locally by {voice}.")
         } else {
-            format!("Your recording goes to {} ({voice}) for transcription.", provider_name(voice))
+            format!(
+                "Your recording goes to {} ({voice}) for transcription.",
+                provider_name(voice)
+            )
         };
-        format!("{} receives screen content, app text and your request, including any voice transcript.\n\n{audio}\n\nHold the microphone button or your talk keys while speaking. Release to send. Press Esc twice to stop a task.", self.provider())
+        format!(
+            "{} receives screen content, app text and your request, including any voice transcript.\n\n{audio}\n\nHold the microphone button or your talk keys while speaking. Release to send. Press Esc twice to stop a task.",
+            self.provider()
+        )
     }
 
     /// Who gets the screen, voice and app text for this model.
@@ -294,23 +300,33 @@ pub fn provider_name(model: &str) -> String {
 pub const AUTO_SPEECH: &str = "Auto";
 pub const CHATGPT_SPEECH: &str = "chatgpt:gpt-6.3-astra";
 pub const SPEECH_OPTIONS: &[&str] = &[
-    AUTO_SPEECH, CHATGPT_SPEECH, "parakeet:v3", "whisper:small",
-    "openai:gpt-4o-mini-transcribe", "gemini:gemini-2.5-flash",
-    "openai-compatible:whisper-1", "whisper-local:whisper-1",
+    AUTO_SPEECH,
+    CHATGPT_SPEECH,
+    "parakeet:v3",
+    "whisper:small",
+    "openai:gpt-4o-mini-transcribe",
+    "gemini:gemini-2.5-flash",
+    "openai-compatible:whisper-1",
+    "whisper-local:whisper-1",
 ];
 
 pub fn local_speech(spec: &str) -> bool {
-    matches!(spec, "parakeet:v3" | "whisper:small" | "whisper:turbo" | "canary:180m-flash")
-        || spec
-            .strip_prefix("whisper-local:")
-            .is_some_and(|m| !m.is_empty() && !m.contains(char::is_whitespace))
+    matches!(
+        spec,
+        "parakeet:v3" | "whisper:small" | "whisper:turbo" | "canary:180m-flash"
+    ) || spec
+        .strip_prefix("whisper-local:")
+        .is_some_and(|m| !m.is_empty() && !m.contains(char::is_whitespace))
 }
 
 pub fn valid_speech(spec: &str) -> bool {
-    spec == AUTO_SPEECH || spec == CHATGPT_SPEECH || local_speech(spec)
+    spec == AUTO_SPEECH
+        || spec == CHATGPT_SPEECH
+        || local_speech(spec)
         || spec.split_once(':').is_some_and(|(vendor, model)| {
             matches!(vendor, "openai" | "gemini" | "openai-compatible" | "deepseek")
-                && !model.is_empty() && !model.contains(char::is_whitespace)
+                && !model.is_empty()
+                && !model.contains(char::is_whitespace)
         })
 }
 
@@ -447,8 +463,10 @@ mod tests {
 
     #[test]
     fn compatible_servers_do_not_reuse_provider_consent() {
-        let mut s = Settings::default();
-        s.model = "openai-compatible:test".into();
+        let mut s = Settings {
+            model: "openai-compatible:test".into(),
+            ..Settings::default()
+        };
         assert_eq!(s.provider(), "the configured OpenAI-compatible server");
         s.disclosed_to = Some(s.provider());
         assert!(s.needs_disclosure());
@@ -535,7 +553,10 @@ mod tests {
         s.speech = AUTO_SPEECH.into();
         assert_eq!(s.speech_model(), "parakeet:v3");
         s.speech = "openai:gpt-4o-mini-transcribe".into();
-        assert_eq!(speech_key(s.speech_model()).as_deref(), Some("FREEFALL_VOICE_OPENAI_API_KEY"));
+        assert_eq!(
+            speech_key(s.speech_model()).as_deref(),
+            Some("FREEFALL_VOICE_OPENAI_API_KEY")
+        );
         assert_ne!(speech_key(s.speech_model()).as_deref(), key_env(&s.model));
         assert!(!valid_speech("unknown:bad"));
     }
@@ -544,7 +565,10 @@ mod tests {
     fn chatgpt_uses_plan_sign_in() {
         assert_eq!(key_env("chatgpt:"), None);
         assert_eq!(provider_name("chatgpt:"), "ChatGPT via Codex");
-        assert_eq!(Settings::parse(&format!("model={CHATGPT_MODEL}\n")).model, CHATGPT_MODEL);
+        assert_eq!(
+            Settings::parse(&format!("model={CHATGPT_MODEL}\n")).model,
+            CHATGPT_MODEL
+        );
         assert_eq!(key_env(CHATGPT_MODEL), None);
     }
 
@@ -691,10 +715,7 @@ mod tests {
         assert_eq!((py, isolated), (dev.clone(), false));
         let (py, args) = brain_launch(exe, "openai:x", &env, &exists).unwrap();
         assert_eq!(py, dev);
-        assert_eq!(
-            args,
-            ["-B", "-m", "freefall.cli", "serve", "--provider", "openai:x"]
-        );
+        assert_eq!(args, ["-B", "-m", "freefall.cli", "serve", "--provider", "openai:x"]);
 
         assert!(brain_python(exe, &none, &|_| false).is_none());
         assert!(brain_python(exe, &env, &|_| false).is_none());

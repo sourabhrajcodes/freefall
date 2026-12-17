@@ -1,4 +1,5 @@
 """Check ChatGPT readiness without submitting a turn or reading account files."""
+
 import asyncio
 import subprocess
 from pathlib import Path
@@ -14,8 +15,12 @@ async def check(login=False):
     if status == "signed-out" and login:
         try:
             await asyncio.to_thread(
-                subprocess.run, [exe, "login"], cwd=Path.home(), env=chatgpt.child_env(exe),
-                stdin=subprocess.DEVNULL, timeout=180,
+                subprocess.run,
+                [exe, "login"],
+                cwd=Path.home(),
+                env=chatgpt.child_env(exe),
+                stdin=subprocess.DEVNULL,
+                timeout=180,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except (OSError, subprocess.SubprocessError):
@@ -26,7 +31,8 @@ async def check(login=False):
         return 3
     try:
         provider = chatgpt.ChatGPTProvider("", codex_bin=exe, workdir=str(Path.home() / ".freefall/chatgpt-workdir"))
-        await asyncio.wait_for(provider.warm(), timeout=60)
+        async with asyncio.timeout(60):
+            await provider.warm()
         client = await provider._client()
         cursor = None
         for _ in range(20):

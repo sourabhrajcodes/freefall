@@ -44,29 +44,52 @@ menu-bar popover:
 
 - **Icon in the notification area.** Click it to show or hide the window;
   right-click for Quit. Closing the window only hides it.
-- **Ask field and history.** Type a request and press Enter; replies,
-  results and errors are listed below it. Stop ends the task.
-- **Mode.** Background (the default), Dry-run and Guide; Drive appears only
-  after "Allow Drive mode" is checked, saved and confirmed once.
+- **Ask field and history.** Type a request and press Enter or click the
+  orange **Send ↵** button that replaces the key cap while there is text;
+  replies, results and errors are listed in the Now card. Stop ends the task.
+- **Mode.** Background, Dry-run, Guide and Drive as a segmented control;
+  Drive appears only after "Allow Drive mode" is checked, saved and
+  confirmed once.
 - **Confirmations.** When the brain asks before a send, delete, payment or
-  password, a small window counts down (3 s, as the macOS default). Now does
-  it; Cancel, closing the window or the end of the countdown does not.
-  Esc twice or a takeover while it waits turns a Now into a no.
-- **Companion.** A dot and the command's text show where each pointer
-  command acts, before it runs; hidden when the task ends.
-- **Push to talk.** Hold Ctrl+Space (Ctrl+Shift+Space when another program
-  has Ctrl+Space) to talk; the default microphone is recorded as PCM16 at
-  24 kHz while the keys are held, then the brain transcribes it.
-- **Model and key.** The model (`vendor:model`, `fake:demo` by default) is
-  saved in `%APPDATA%\Freefall\app.txt`; the key goes to Windows Credential
-  Manager as `Freefall:<ENV NAME>` and is handed only to the brain this app
-  starts, as its environment (never written to a file or sent anywhere).
+  password, a glass pill floats near the pointer with a countdown (3 s, the
+  macOS default; capped by the app), the summary, Cancel and Now. Now does
+  it; Cancel, right-clicking the pill, closing it or the end of the countdown
+  does not. Drag the pill by its body to move it. Esc twice or a takeover
+  while it waits turns a Now into a no.
+- **Companion.** A per-pixel-alpha leaf and label near the pointer shows the
+  state: Listening (rings), Transcribing/Thinking, Working, Paused, Error or
+  Done. Before a pointer command runs, its text is shown at the spot it will
+  act on. Hidden when the task ends.
+- **Push to talk.** Hold Ctrl+Space to talk (fallbacks when another program
+  owns it: Ctrl+Shift+Space, then Ctrl+Alt+Space; the key cap shows the one
+  registered). The default microphone is recorded locally as PCM16 at 24 kHz
+  while the keys are held and sent when released; the brain transcribes it
+  (local `parakeet:v3`/`whisper:small`, or the selected Speech model).
+  `FREEFALL_VOICE_<VENDOR>_API_KEY` overrides a vendor key for speech only.
+- **Model, speech and key.** The gear opens settings: Model, API key,
+  Speech, Connect ChatGPT, Allow Drive mode, Speak replies, Private mode,
+  Save. **Connect ChatGPT** checks the Microsoft Store Codex app sign-in and
+  fills in `chatgpt:gpt-6.1-terra` (no API key). `Speech = Auto` uses
+  `chatgpt:gpt-6.3-astra` for `chatgpt:` models and `parakeet:v3`
+  otherwise. Settings live in `%APPDATA%\Freefall\app.txt`; the key goes to
+  Windows Credential Manager as `Freefall:<ENV NAME>` and is handed only to
+  the brain this app starts, as its environment (never written to a file or
+  sent anywhere).
 - **The brain.** When nothing answers on `127.0.0.1:8765`, the app starts the
   installed brain (`brain\python\python.exe -I -B -m freefall.cli serve`, next
   to `bin\`), or, from a source checkout, the Python in `FREEFALL_PYTHON`,
   and stops it on Quit. A brain you started yourself is used as is.
-- **Disclosure.** Before the first frame goes to a provider, the app says
-  what is sent and to whom, and asks once per provider.
+- **Disclosure.** Before the first frame or recording goes to a provider, the
+  app says what is sent and to whom, and asks once per provider and speech
+  model (saved as `disclosed_to`). For push to talk the dialog is shown after
+  you release the keys, so it never interrupts holding them. Configurable
+  OpenAI-compatible servers ask once per session.
+- **Launcher.** `Start-Freefall.cmd` at the repository root starts
+  `clients\target\release\freefall-app.exe` with `FREEFALL_PYTHON` (from
+  `.venv` next to the checkout, or `..\freefall\.venv`), `PYTHONPATH` set to
+  this checkout's `src` and `PYTHONSAFEPATH=1`. Only one copy runs; launching
+  again brings the window forward. The window opens topmost; the tray icon
+  toggles it and its menu has Quit.
 
 - **Which app.** "Private mode" names one app (as `--private`): only its
   windows are captured and read. Without one, Background works in the app
@@ -84,6 +107,29 @@ menu-bar popover:
 Freefall's own windows (the window, the confirmation, the companion and the
 ink) are excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`), so the
 model never sees them. Frames are sent only while a task runs.
+
+### From source on Windows 11 ARM64
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+# optional, local offline speech-to-text on ARM64:
+.\.venv\Scripts\python.exe -m pip install onnx-asr==0.13.0 "onnxruntime>=1.32"
+cargo build --locked --release --manifest-path clients\Cargo.toml -p freefall-windows --bin freefall-app --bin freefall-windows
+.\Start-Freefall.cmd
+```
+
+Requires Rust with the `aarch64-pc-windows-msvc` toolchain and Python 3.12.
+New Windows source files: `clients/windows/src/win/aa.rs` (GDI+ flat FFI,
+antialiased primitives and per-pixel-alpha `Surface` for the glass pill and
+companion), `clients/core/src/windows_launch.rs` (`open` via
+`ShellExecuteW`, then a cached Start-menu `Get-StartApps` lookup feeding
+`IApplicationActivationManager` for Store apps) and
+`src/freefall/windows_chatgpt.py` (the Connect ChatGPT readiness probe).
+The upstream `local-stt` extra pins `onnxruntime==1.23.2`, which has no
+Windows ARM64 wheel; install `onnx-asr==0.13.0` with a newer `onnxruntime`
+as above for `parakeet:v3` / `whisper:small`. The preview MSI is x64 only;
+there is no ARM64 CI job yet (`windows-latest` is x64).
 
 ## What each part does
 

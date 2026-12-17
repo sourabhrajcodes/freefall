@@ -1,4 +1,5 @@
 """Verify voice routing with fake keys and a scripted Codex connection."""
+
 import asyncio
 import base64
 

@@ -22,7 +22,7 @@ Freefall is a voice and screen agent for macOS that works with any model: OpenAI
 
 ## Install
 
-macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux are in preview: a Windows MSI (not signed yet) and a Linux AppImage are on the [releases page](https://github.com/walidboulanouar/freefall/releases).
+macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux are in preview: a Windows MSI (not signed yet) and a Linux AppImage are on the [releases page](https://github.com/walidboulanouar/freefall/releases). On Windows 11 **ARM64** (Snapdragon), build the Windows app from source — see [Windows (ARM64) from source](#windows-arm64-from-source).
 
 <p>
   <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg"><img src="https://img.shields.io/badge/Download-Freefall%20for%20macOS-black?style=for-the-badge&logo=apple" alt="Download Freefall for macOS (DMG)"></a>
@@ -79,6 +79,34 @@ supported provider with a key and may incur charges. It uses your configured mod
 text provider and defaults for the others. To test just one model, use
 `freefall doctor --ping --ping-spec gemini:YOUR_MODEL_ID`. A ping that returns no text within
 20 tokens is inconclusive about model access and appears as a failed check.
+
+## Windows (ARM64) from source
+
+On Windows 11 on ARM64 (Snapdragon) the native Rust app (`freefall-app`) runs with the same Python brain over the loopback WebSocket. It has a light popover like the macOS app, a glass confirmation pill, and a floating companion near the pointer with six states: **Listening** (rings), **Thinking / Transcribing**, **Working**, **Paused**, **Error**, and **Done**.
+
+Requirements: Windows 11 ARM64, Rust with the `aarch64-pc-windows-msvc` toolchain (MSVC build tools), Python 3.12 and git. For ChatGPT you also need the OpenAI Codex app from the Microsoft Store, signed in with your ChatGPT account.
+
+```powershell
+git clone https://github.com/sourabhrajcodes/freefall freefall
+cd freefall
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+# optional: local, offline speech-to-text on ARM64 (parakeet:v3 / whisper:small)
+.\.venv\Scripts\python.exe -m pip install onnx-asr==0.13.0 "onnxruntime>=1.32"
+cargo build --locked --release --manifest-path clients\Cargo.toml -p freefall-windows --bin freefall-app --bin freefall-windows
+.\Start-Freefall.cmd
+```
+
+`Start-Freefall.cmd` looks for Python in `.venv` next to the checkout (or in `..\freefall\.venv`), sets `PYTHONPATH` to this checkout's `src` and starts `clients\target\release\freefall-app.exe`. To use another interpreter, set `FREEFALL_PYTHON` to a Python 3.12 that has Freefall installed. Only one copy runs; launching again brings the window forward.
+
+- **Talking.** Hold **Ctrl+Space** (or press and hold the orange microphone button) while you speak, then release. If another program already owns Ctrl+Space the app falls back to **Ctrl+Shift+Space**, then **Ctrl+Alt+Space**; the key cap in the ask bar always shows the one in use. Audio is recorded locally while you hold; the first time a model or speech choice needs your OK, a disclosure dialog appears **after you release**, before any audio leaves the machine (`Cancel` discards the recording; the choice is saved for that provider and speech model).
+- **Typing.** Type in the ask bar and press **Enter** or click the orange **Send ↵** button. Replies, steps and errors appear in the **Now** card; **Stop** ends the task; pressing **Esc** twice also stops it.
+- **Modes.** Background, Dry-run, Guide and Drive (Drive must be allowed once under the gear). In Drive mode risky actions show a **Cancel / Now** confirmation pill near the pointer; the countdown defaults to 3 s and an unanswered countdown means *not done*. Touching the mouse or keyboard takes over the task.
+- **Companion.** While Freefall works, a leaf near the pointer shows the state: Listening rings → Transcribing → Thinking/Working → Paused (waiting for you) → Done or Error. It hides when the task ends.
+- **Models.** The gear opens settings: Model, API key, Speech, Connect ChatGPT, Allow Drive mode, Speak replies, Private mode. **Connect ChatGPT** checks the signed-in Store Codex app and fills in `chatgpt:gpt-6.1-terra` (no API key; click Save). Any `vendor:model` works, including `openai-compatible:...` for an OpenAI-compatible server or local model. Keys are stored in Windows Credential Manager as `Freefall:<ENV NAME>`, never in a file.
+- **Speech.** `Speech = Auto` uses `chatgpt:gpt-6.3-astra` for `chatgpt:` models (transcribed through your ChatGPT sign-in via Codex) and otherwise `parakeet:v3`. Pick `parakeet:v3` or `whisper:small` for local offline transcription, another vendor's STT model, or use a separate voice key with `FREEFALL_VOICE_<VENDOR>_API_KEY` (for example `FREEFALL_VOICE_OPENAI_API_KEY`).
+- **Settings files and tray.** Settings live in `%APPDATA%\Freefall\app.txt`; CLI brain settings in `%USERPROFILE%\.config\freefall\config.toml`. Left-click the tray icon shows or hides the window; right-click it to quit. Freefall's own windows are excluded from screen capture, so the model never sees them.
+- **Notes.** The first ask of a session starts the Python brain, so the first voice request can take 10–15 s. The preview MSI on the releases page is x64 and unsigned; this ARM64 flow is built from source. There is no auto-start entry yet, and CI currently builds/tests Windows x64 only.
 
 ## How it works
 
@@ -488,7 +516,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 **The app says it cannot find its brain.** Run `make app` in the Freefall folder (it records where the brain lives), then click Retry. `make doctor` explains anything else that is missing.
 
-**Windows or Linux?** In preview. Freefall runs on macOS 14 or later, and v0.2.0 adds a Windows preview (an MSI installer, not signed yet) and a Linux preview (an AppImage for X11 and Wayland), on the [releases page](https://github.com/walidboulanouar/freefall/releases). Both still need more testing on real machines, so expect rough edges and please report what you find.
+**Windows or Linux?** In preview. Freefall runs on macOS 14 or later, and v0.2.0 adds a Windows preview (an MSI installer, not signed yet) and a Linux preview (an AppImage for X11 and Wayland), on the [releases page](https://github.com/walidboulanouar/freefall/releases). Windows 11 ARM64 can run the Windows app built from source — see [Windows (ARM64) from source](#windows-arm64-from-source). Both still need more testing on real machines, so expect rough edges and please report what you find.
 
 <a id="intel-mac"></a>**Intel Mac?** Not supported in v0.2.0, and not tested. `Freefall-macOS.dmg` is built for Apple silicon only. A source install (`make app`) stops at the `cryptography` package: since version 49 it ships no ready-made wheel for Intel Macs, so pip builds it, which needs a Rust toolchain and OpenSSL 3 (macOS only has LibreSSL). Freefall does not pin an older `cryptography` because those versions have known security advisories. To try anyway, at your own risk: install Rust with [rustup](https://rustup.rs) and OpenSSL 3 (for example Homebrew's `openssl@3` formula), then run `export OPENSSL_DIR="$(brew --prefix openssl@3)"` and `make app` (the [cryptography install docs](https://cryptography.io/en/latest/installation/#building-cryptography-on-macos) have the details). Other parts may still not work on an Intel Mac.
 

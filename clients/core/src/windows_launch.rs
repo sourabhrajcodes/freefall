@@ -12,9 +12,7 @@ use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
-use windows::Win32::UI::Shell::{
-    AO_NONE, ApplicationActivationManager, IApplicationActivationManager, ShellExecuteW,
-};
+use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -58,9 +56,8 @@ pub(super) fn open(name: &str) -> Result<Value, String> {
     }
     let file = HSTRING::from(name);
     // SAFETY: the UTF-16 strings remain live throughout the call.
-    let code = unsafe {
-        ShellExecuteW(None, w!("open"), &file, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
-    }.0 as isize;
+    let code =
+        unsafe { ShellExecuteW(None, w!("open"), &file, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) }.0 as isize;
     if code > 32 {
         return Ok(json!({ "via": "shell", "opened": name }));
     }
@@ -74,9 +71,13 @@ pub(super) fn open(name: &str) -> Result<Value, String> {
         // SAFETY: `_com` ensures COM is initialized on this thread; the ID lives through activation.
         let pid = unsafe {
             CoCreateInstance::<_, IApplicationActivationManager>(
-                &ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER,
-            ).and_then(|manager| manager.ActivateApplication(&id, PCWSTR::null(), AO_NONE))
-        }.map_err(|e| format!("open_failed: {name}: {e}"))?;
+                &ApplicationActivationManager,
+                None,
+                CLSCTX_LOCAL_SERVER,
+            )
+            .and_then(|manager| manager.ActivateApplication(&id, PCWSTR::null(), AO_NONE))
+        }
+        .map_err(|e| format!("open_failed: {name}: {e}"))?;
         if pid == 0 {
             return Err(format!("open_failed: no process for {name}"));
         }
@@ -192,8 +193,7 @@ fn parse_apps(text: &str) -> Vec<(String, String)> {
         .filter_map(|line| {
             let (display, id) = line.split_once('\t')?;
             let (display, id) = (display.trim(), id.trim());
-            (!display.is_empty() && !id.is_empty())
-                .then(|| (display.to_owned(), id.to_owned()))
+            (!display.is_empty() && !id.is_empty()).then(|| (display.to_owned(), id.to_owned()))
         })
         .collect()
 }

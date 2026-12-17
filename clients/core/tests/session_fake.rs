@@ -844,7 +844,12 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
     assert_eq!(r[0]["error"], json!("off_target_app"));
     let r = command(&mut brain, &mut c, open("fixtureapp.exe", "background"));
     #[cfg(windows)]
-    assert!(r[0]["error"].as_str().unwrap().starts_with("open_failed: Windows could not open fixtureapp.exe"));
+    assert!(
+        r[0]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("open_failed: Windows could not open fixtureapp.exe")
+    );
     #[cfg(not(windows))]
     assert_eq!(
         r[0]["error"],

@@ -450,17 +450,22 @@ class ChatGPTSpeech:
         turn = None
         try:
             data = base64.b64encode(pcm_to_wav(pcm, rate)).decode("ascii")
-            result = await client.request("turn/start", {
-                "threadId": thread,
-                "input": [
-                    {"type": "text", "text": "Transcribe this recording.", "text_elements": []},
-                    {"type": "audio", "url": "data:audio/wav;base64," + data},
-                ],
-                "outputSchema": {
-                    "type": "object", "properties": {"transcript": {"type": "string"}},
-                    "required": ["transcript"], "additionalProperties": False,
+            result = await client.request(
+                "turn/start",
+                {
+                    "threadId": thread,
+                    "input": [
+                        {"type": "text", "text": "Transcribe this recording.", "text_elements": []},
+                        {"type": "audio", "url": "data:audio/wav;base64," + data},
+                    ],
+                    "outputSchema": {
+                        "type": "object",
+                        "properties": {"transcript": {"type": "string"}},
+                        "required": ["transcript"],
+                        "additionalProperties": False,
+                    },
                 },
-            })
+            )
             turn = result["turn"]["id"]
             final = None
             async with asyncio.timeout(45):
@@ -486,7 +491,7 @@ class ChatGPTSpeech:
                         try:
                             transcript = json.loads(final)["transcript"]
                         except (ValueError, KeyError, TypeError):
-                            raise ProviderError("Invalid voice input")
+                            raise ProviderError("Invalid voice input") from None
                         if not isinstance(transcript, str):
                             raise ProviderError("Invalid voice input")
                         return transcript.strip()
@@ -494,10 +499,8 @@ class ChatGPTSpeech:
             client.unsubscribe(thread)
             if turn and not getattr(client, "closed", False):
                 try:
-                    await asyncio.wait_for(
-                        client.request("turn/interrupt", {"threadId": thread, "turnId": turn}, timeout=3),
-                        timeout=1.0,
-                    )
+                    async with asyncio.timeout(1.0):
+                        await client.request("turn/interrupt", {"threadId": thread, "turnId": turn}, timeout=3)
                 except (ProviderError, TimeoutError, asyncio.TimeoutError, OSError, ConnectionError):
                     pass
 

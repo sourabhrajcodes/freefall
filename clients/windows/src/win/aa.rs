@@ -72,7 +72,9 @@ struct Owned(P, unsafe extern "system" fn(P) -> i32);
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        unsafe { (self.1)(self.0); }
+        unsafe {
+            (self.1)(self.0);
+        }
     }
 }
 
@@ -110,6 +112,7 @@ unsafe fn paint(dc: HDC, fill: u32, border: Option<u32>, build: impl FnOnce(P) -
 ///
 /// # Safety
 /// A live startup guard must exist and `dc` must be a valid, exclusive HDC.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn rr_aa(
     dc: HDC,
     x: i32,
@@ -228,15 +231,8 @@ unsafe extern "system" {
         codepoints: *mut i32,
         lines: *mut i32,
     ) -> i32;
-    fn GdipDrawString(
-        g: P,
-        string: *const u16,
-        length: i32,
-        font: P,
-        layout: *const RectF,
-        format: P,
-        brush: P,
-    ) -> i32;
+    fn GdipDrawString(g: P, string: *const u16, length: i32, font: P, layout: *const RectF, format: P, brush: P)
+    -> i32;
     fn GdipDeleteStringFormat(format: P) -> i32;
 }
 
@@ -300,7 +296,12 @@ impl Surface {
             if d <= 0.0 {
                 ok = check(GdipAddPathRectangle(path, x, y, w, h)).is_ok();
             } else {
-                for (a, b, ang) in [(x, y, 180.0), (right, y, 270.0), (right, bottom, 0.0), (x, bottom, 90.0)] {
+                for (a, b, ang) in [
+                    (x, y, 180.0),
+                    (right, y, 270.0),
+                    (right, bottom, 0.0),
+                    (x, bottom, 90.0),
+                ] {
                     if check(GdipAddPathArc(path, a, b, d, d, ang, 90.0)).is_err() {
                         ok = false;
                     }
@@ -332,7 +333,9 @@ impl Surface {
     #[allow(clippy::too_many_arguments)]
     pub fn stroke_round(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, argb: u32) {
         unsafe {
-            let Some(path) = Self::round_path(x, y, w, h, radius) else { return };
+            let Some(path) = Self::round_path(x, y, w, h, radius) else {
+                return;
+            };
             let mut pen = null_mut();
             if check(GdipCreatePen1(argb, width, 2, &mut pen)).is_ok() {
                 let _ = GdipDrawPath(self.g, pen, path);
@@ -365,13 +368,7 @@ impl Surface {
     }
 
     /// Runs `f` with a font + single-line ellipsizing format; frees both afterwards.
-    fn with_font<R>(
-        &self,
-        em: f32,
-        bold: bool,
-        align: i32,
-        f: impl FnOnce(P, P) -> R,
-    ) -> Option<R> {
+    fn with_font<R>(&self, em: f32, bold: bool, align: i32, f: impl FnOnce(P, P) -> R) -> Option<R> {
         unsafe {
             let mut family = null_mut();
             let name: Vec<u16> = "Segoe UI Variable Text\0".encode_utf16().collect();
@@ -493,8 +490,15 @@ impl Surface {
             // Second control point sits back along the arc's tangent at -25 deg
             // (clockwise tangent = (-sin t0, cos t0)), so the join is smooth.
             let _ = GdipAddPathBezier(
-                path, tx, ty,
-                px(0.315), py(0.095), ex + handle * t0.sin(), ey - handle * t0.cos(), ex, ey,
+                path,
+                tx,
+                ty,
+                px(0.315),
+                py(0.095),
+                ex + handle * t0.sin(),
+                ey - handle * t0.cos(),
+                ex,
+                ey,
             );
             let _ = GdipAddPathArc(path, lcx - lr, lcy - lr, 2.0 * lr, 2.0 * lr, -25.0, 193.0);
             let _ = GdipAddPathLine(path, lcx + lr * a_end.cos(), lcy + lr * a_end.sin(), tx, ty);
@@ -530,8 +534,18 @@ impl Surface {
         }
         self.with_font(em, bold, 0, |font, format| unsafe {
             let ws: Vec<u16> = s.encode_utf16().collect();
-            let layout = RectF { x: 0.0, y: 0.0, w: 2000.0, h: 200.0 };
-            let mut bound = RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+            let layout = RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 2000.0,
+                h: 200.0,
+            };
+            let mut bound = RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            };
             let _ = GdipMeasureString(
                 self.g,
                 ws.as_ptr(),
