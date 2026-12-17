@@ -333,14 +333,27 @@ fn credential_target(env: &str) -> HSTRING {
 pub fn read_key(env: &str) -> Option<String> {
     let target = credential_target(env);
     let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
-    // SAFETY: valid target string; the credential is freed with CredFree.
+    // SAFETY: valid target string; the credential is freed with CredFree on every path.
     unsafe {
         CredReadW(&target, CRED_TYPE_GENERIC, None, &mut cred).ok()?;
+        if cred.is_null() {
+            return None;
+        }
+        // Free the Win32 credential however this function leaves.
+        struct CredGuard(*mut CREDENTIALW);
+        impl Drop for CredGuard {
+            fn drop(&mut self) {
+                // SAFETY: the pointer came from a successful CredReadW and is freed once.
+                unsafe { CredFree(self.0 as *const _) };
+            }
+        }
+        let _guard = CredGuard(cred);
         let c = &*cred;
+        if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
+            return None;
+        }
         let bytes = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
-        let key = String::from_utf8(bytes.to_vec()).ok();
-        CredFree(cred as *const _);
-        key
+        String::from_utf8(bytes.to_vec()).ok()
     }
 }
 
