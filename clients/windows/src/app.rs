@@ -1127,6 +1127,26 @@ pub fn key_env(model: &str) -> Option<&'static str> {
     }
 }
 
+/// Only the provider names the app can write, including independent voice keys.
+/// Continue after a failure so the remaining providers can still be cleared.
+pub fn clear_saved_keys(mut remove: impl FnMut(&str) -> bool) -> bool {
+    let mut complete = true;
+    for provider in [
+        "openai",
+        "anthropic",
+        "gemini",
+        "openrouter",
+        "deepseek",
+        "openai-compatible",
+    ] {
+        if let Some(name) = key_env(provider) {
+            complete &= remove(name);
+            complete &= remove(&format!("FREEFALL_VOICE_{name}"));
+        }
+    }
+    complete
+}
+
 /// The modes the window offers; Drive only after the person allowed it.
 pub fn modes(drive_allowed: bool) -> Vec<Mode> {
     let mut m = vec![Mode::Background, Mode::DryRun, Mode::Guide];
@@ -1287,6 +1307,28 @@ mod tests {
             CHATGPT_MODEL
         );
         assert_eq!(key_env(CHATGPT_MODEL), None);
+    }
+
+    #[test]
+    fn reset_limits_deletion_and_reports_partial_failure() {
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(!clear_saved_keys(|name| {
+            assert!(seen.insert(name.to_owned()));
+            name != "OPENAI_API_KEY"
+        }));
+        assert_eq!(seen.len(), 12);
+        for name in [
+            "OPENAI",
+            "ANTHROPIC",
+            "GEMINI",
+            "OPENROUTER",
+            "DEEPSEEK",
+            "OPENAI_COMPATIBLE",
+        ] {
+            assert!(seen.contains(&format!("{name}_API_KEY")));
+            assert!(seen.contains(&format!("FREEFALL_VOICE_{name}_API_KEY")));
+        }
+        assert!(clear_saved_keys(|_| true));
     }
 
     #[test]

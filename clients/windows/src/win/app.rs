@@ -39,7 +39,7 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Media::Speech::{ISpVoice, SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK, SpVoice};
 use windows::Win32::Security::Credentials::{
-    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW, CredWriteW,
+    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::JobObjects::{
@@ -93,6 +93,7 @@ const ID_SPEECH_KEY: i32 = 135;
 const ID_CHATGPT: i32 = 133;
 const ID_GEAR: i32 = 131; // settings sheet toggle (top right)
 const ID_HINT: i32 = 132; // placeholder over the empty ask field
+const ID_RESET: i32 = 138;
 const ID_TEST_TASK: i32 = 136; // settings sheet: test the task provider
 const ID_TEST_VOICE: i32 = 137; // settings sheet: test the speech provider
 
@@ -303,6 +304,7 @@ enum ConsentAction {
     SendTask(String),
     SendVoice(Vec<u8>, Option<[f64; 2]>),
     SaveDrive,
+    Reset,
 }
 
 /// Informed consent drawn inside the popover instead of a modal MessageBox:
@@ -605,7 +607,7 @@ fn readiness_for(model: &str, state: Option<i32>, checking: bool, python_ok: boo
         Some(env) => {
             if key_present(env) {
                 Readiness {
-                    label: "API key saved".into(),
+                    label: "Key available".into(),
                     hint: env.to_string(),
                     color: C_GREEN,
                 }
@@ -1440,6 +1442,8 @@ fn answer_consent(ui: &mut Ui, allow: bool) {
             set_status(ui, "Transcribing");
             send_voice_request(ui, pcm, pointer);
         }
+        (true, ConsentAction::Reset) => reset_app(ui),
+        (false, ConsentAction::Reset) => set_status(ui, "Reset cancelled"),
         (true, ConsentAction::SaveDrive) => {
             set_status(ui, "Waiting for you");
             do_save_from_window(ui, true);
@@ -2046,15 +2050,18 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
         ID_CHATGPT,
         fonts.button,
     );
-    // Test buttons beside the Task API key and Voice API key labels.
-    for (id, y) in [(ID_TEST_TASK, 496), (ID_TEST_VOICE, 554)] {
+    for (id, label, rect) in [
+        (ID_TEST_TASK, "Test Connection", [144, 494, 130, 21]),
+        (ID_TEST_VOICE, "Test", [368, 552, 52, 21]),
+        (ID_RESET, "Reset Freefall", [294, 610, 126, 21]),
+    ] {
         control(
             h,
             w!("BUTTON"),
-            "Test",
+            label,
             BS_OWNERDRAW as u32 | WS_TABSTOP.0,
             Default::default(),
-            [368, y, 52, 20],
+            rect,
             id,
             fonts.small,
         );
@@ -2070,6 +2077,7 @@ fn build_main(h: HWND, s: &Settings, _talk_keys: &str, fonts: &Fonts) {
             ID_SAVE,
             ID_CHATGPT,
             ID_TEST_TASK,
+            ID_RESET,
             ID_TEST_VOICE,
             ID_SPEECH,
             ID_SPEECH_KEY,
@@ -2110,7 +2118,7 @@ fn sync_settings_fields(ui: &mut Ui) {
     ui.save_flash_until = None;
     set_text(ui.main, ID_SAVE, "Save");
     if !ui.testing_task {
-        set_text(ui.main, ID_TEST_TASK, "Test");
+        set_text(ui.main, ID_TEST_TASK, "Test Connection");
     }
     if !ui.testing_voice {
         set_text(ui.main, ID_TEST_VOICE, "Test");
@@ -2154,6 +2162,7 @@ fn toggle_settings(ui: &mut Ui) {
             ID_SAVE,
             ID_CHATGPT,
             ID_TEST_TASK,
+            ID_RESET,
             ID_TEST_VOICE,
             ID_SPEECH,
             ID_SPEECH_KEY,
@@ -2232,6 +2241,13 @@ fn start_test(ui: &mut Ui, kind: app::TestKind) {
             } else {
                 raw
             };
+            if model == app::DEMO_MODEL {
+                history(
+                    ui,
+                    "Offline demo has no connection to test. Enter a provider model first.",
+                );
+                return;
+            }
             if !app::valid_model(&model) {
                 history(
                     ui,
@@ -2287,6 +2303,71 @@ fn start_test(ui: &mut Ui, kind: app::TestKind) {
             message,
         });
     });
+}
+
+fn reset_available(ui: &mut Ui) -> bool {
+    if ui.card.is_active()
+        || ui.stopping
+        || ui.talking.is_some()
+        || ui.released.is_some()
+        || ui.awaiting_transcript
+        || ui.talk_until.is_some()
+        || ui.testing_task
+        || ui.testing_voice
+        || ui.checking_chatgpt
+    {
+        history(
+            ui,
+            "Finish or stop the current task, recording or connection check before resetting.",
+        );
+        return false;
+    }
+    true
+}
+
+fn reset_app(ui: &mut Ui) {
+    if !reset_available(ui) {
+        return;
+    }
+    let Some(path) = settings_path() else {
+        history(ui, "Reset cancelled. AppData unavailable.");
+        return;
+    };
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        history(ui, "Could not reset app preferences. Keys unchanged.");
+        return;
+    }
+    let complete = app::clear_saved_keys(|env| {
+        let target = credential_target(env);
+        // SAFETY: the owned target lives through this call. Never enumerate unrelated credentials.
+        match unsafe { CredDeleteW(&target, CRED_TYPE_GENERIC, None) } {
+            Ok(()) => true,
+            Err(e) => e.code() == windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult(),
+        }
+    });
+    ui.settings = Settings::default();
+    ui.session_consent = None;
+    ui.chatgpt_state = None;
+    ui.brain_connected = false;
+    let _ = ui.voice.send(None);
+    let sent = ui.worker.send(ToWorker::Reconfigure(ui.settings.clone())).is_ok();
+    sync_settings_fields(ui);
+    rebuild_modes(ui.main, ui.settings.drive_allowed, &ui.fonts);
+    invalidate_modes(ui);
+    refresh_readiness(ui);
+    set_status(ui, "Waiting for you");
+    history(
+        ui,
+        if !complete {
+            "Preferences reset. Some Freefall keys could not be removed. Check Windows Credential Manager."
+        } else if !sent {
+            "Preferences and keys cleared. Restart Freefall to reload."
+        } else {
+            "Freefall reset to offline demo. Saved task and voice keys cleared."
+        },
+    );
 }
 
 fn save_from_window(ui: &mut Ui) {
@@ -2521,6 +2602,13 @@ fn on_command(ui: &mut Ui, id: i32, code: u32) {
         }
         ID_GEAR if code == 0 => toggle_settings(ui),
         ID_CHATGPT if code == 0 => start_chatgpt_probe(ui, true),
+        ID_RESET if code == 0 && ui.consent.is_none() => {
+            if reset_available(ui) {
+                request_consent(ui, "Reset Freefall?".into(),
+                    "Delete app preferences and all task and voice keys saved by Freefall in Windows? This cannot be undone. Codex sign-in, environment variables and CLI config stay unchanged.".into(),
+                    ConsentAction::Reset);
+            }
+        }
         ID_TEST_TASK if code == 0 => start_test(ui, app::TestKind::Task),
         ID_TEST_VOICE if code == 0 => start_test(ui, app::TestKind::Voice),
         ID_SAVE if code == 0 => save_from_window(ui),
@@ -2965,7 +3053,15 @@ fn drain_worker(ui: &mut Ui) {
                         ID_TEST_VOICE
                     }
                 };
-                set_text(ui.main, button, "Test");
+                set_text(
+                    ui.main,
+                    button,
+                    if button == ID_TEST_TASK {
+                        "Test Connection"
+                    } else {
+                        "Test"
+                    },
+                );
                 // SAFETY: our own button.
                 unsafe {
                     let _ = InvalidateRect(Some(item(ui.main, button)), None, false);
@@ -3466,7 +3562,7 @@ fn paint_card(dc: HDC, fonts: &Fonts, card: &app::CardModel, info: &CardInfo<'_>
             // Always-visible model and readiness block; clicking it opens Settings.
             text(dc, summary, [29, 366, 382, 20], C_TEXT, fonts.caption, TXT_C);
             let line = if brain_connected && ready.color == C_GREEN {
-                format!("{} · session connected", ready.label)
+                format!("{} · session active", ready.label)
             } else {
                 format!("{} · {}", ready.label, ready.hint)
             };
@@ -3851,7 +3947,7 @@ fn paint_main(dc: HDC, hwnd: HWND, _w: i32, _h: i32) {
     // Settings sheet (gear): fields, switches, Save.
     if open {
         solid(dc, [0, 488, WIN_W, 1], C_HAIR);
-        text(dc, "Task model", [20, 498, 250, 16], C_MUTED, fonts.tiny, TXT_L);
+        text(dc, "Task model", [20, 498, 120, 16], C_MUTED, fonts.tiny, TXT_L);
         rr(dc, [20, 516, 254, 30], 8, C_FIELD, Some(C_FIELD_BORDER));
         text(
             dc,
@@ -3868,7 +3964,7 @@ fn paint_main(dc: HDC, hwnd: HWND, _w: i32, _h: i32) {
         text(
             dc,
             "Private mode  ·  optional app name",
-            [20, 614, 400, 16],
+            [20, 614, 270, 16],
             C_MUTED,
             fonts.tiny,
             TXT_L,
@@ -3876,7 +3972,7 @@ fn paint_main(dc: HDC, hwnd: HWND, _w: i32, _h: i32) {
         rr(dc, [20, 632, 400, 30], 8, C_FIELD, Some(C_FIELD_BORDER));
         solid(dc, [20, 700, 400, 1], C_HAIR);
         // Status of the model currently in the Task model field (draft), e.g.
-        // "API key saved / OPENAI_COMPATIBLE_API_KEY" or "ChatGPT connected".
+        // "Key available / OPENAI_COMPATIBLE_API_KEY" or "ChatGPT connected".
         let draft_model = get_text(hwnd, ID_MODEL).trim().to_string();
         let draft = readiness_for(&draft_model, chatgpt_state, checking_chatgpt, python_ok);
         text(dc, &draft.label, [222, 706, 118, 16], draft.color, fonts.tiny, TXT_C);
@@ -3889,7 +3985,7 @@ fn paint_main(dc: HDC, hwnd: HWND, _w: i32, _h: i32) {
             }
         } else if app::key_env(&draft_model).is_some() {
             if draft.color == C_GREEN {
-                "Credential Manager".to_string()
+                "Test to verify".to_string()
             } else {
                 "Add key & Save".to_string()
             }
@@ -3983,7 +4079,7 @@ fn draw_item(ui: &Ui, dis: &DRAWITEMSTRUCT) {
             };
             text(dc, &label, [x, y, w, h], color, ui.fonts.button, TXT_C);
         }
-        ID_TEST_TASK | ID_TEST_VOICE => {
+        ID_RESET | ID_TEST_TASK | ID_TEST_VOICE => {
             let fill = if pressed { C_PRESS } else { C_WHITE };
             rr(dc, [x, y, w, h], 6, fill, Some(C_BORDER));
             text(dc, &hwnd_text(dis.hwndItem), [x, y, w, h], C_TEXT, ui.fonts.tiny, TXT_C);
