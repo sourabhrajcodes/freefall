@@ -9,20 +9,69 @@
 <p align="center">
   <a href="https://github.com/sourabhrajcodes/freefall/actions/workflows/ci.yml"><img src="https://github.com/sourabhrajcodes/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
+  <img src="https://img.shields.io/badge/Windows_11-ARM64-blue" alt="Windows 11 ARM64">
 </p>
 
-<p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
+# Freefall for Windows 11 ARM64
+
+Ask Freefall to help with a task on your screen by typing or holding **Ctrl+Space** while you speak. Start in **Dry-run** to review what the agent would do.
+
+This fork of [Freefall](https://github.com/walidboulanouar/freefall) focuses on the native Windows ARM64 client. The animation shows the upstream macOS app.
 
 <p align="center">
-  <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
+  <img src="assets/freefall-hook-talk-small.gif" alt="macOS demo: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
 </p>
 
-Freefall is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
-
-> **Fork note.** This repository is a fork of [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) focused on the native **Windows 11 ARM64** app ([Windows (ARM64) from source](#windows-arm64-from-source)). The macOS app, DMG, one-line installer and releases live **upstream**; links to them below are marked upstream. This fork has no releases or tags yet.
-
 ## Install
+
+| Your goal | Start here |
+| --- | --- |
+| Install an ARM64 MSI or test it on another PC | [Windows installer checklist](clients/windows/packaging/README.md) |
+| Run the Windows client from a checkout | [Windows build instructions](#windows-arm64-from-source) |
+| Install the upstream Mac app | [macOS instructions](#macos-upstream) |
+| Find code, settings or generated files | [Repository map](REPOSITORY.md) |
+
+If you already have a trusted MSI, install it and open **Freefall App** from Start. The MSI includes Python. The developer tools below are only for building from source.
+
+## Windows (ARM64) from source
+
+On Windows 11 on ARM64 (Snapdragon) the native Rust app (`freefall-app`) runs with the same Python brain over the loopback WebSocket. It has a light popover like the macOS app, a glass confirmation pill, and a floating companion near the pointer with six states: **Listening** (rings), **Thinking / Transcribing**, **Working**, **Paused**, **Error**, and **Done**.
+
+### Requirements
+
+- Windows 11 ARM64 and Git
+- Rust with the `aarch64-pc-windows-msvc` target (`rustup target add aarch64-pc-windows-msvc` if it is not installed yet) and the ARM64 MSVC build tools from Visual Studio Build Tools ("Desktop development with C++" plus a Windows 11 SDK)
+- Python 3.12 for ARM64 from python.org (the ARM64 installer; check that `py -3.12 -c "import platform; print(platform.machine())"` prints `ARM64`)
+- For ChatGPT you also need the OpenAI Codex app from the Microsoft Store, signed in with your ChatGPT account.
+
+```powershell
+git clone https://github.com/sourabhrajcodes/freefall freefall
+cd freefall
+rustup target add aarch64-pc-windows-msvc
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+# optional: local, offline speech-to-text on ARM64 (parakeet:v3 / whisper:small)
+.\.venv\Scripts\python.exe -m pip install onnx-asr==0.13.0 onnxruntime==1.32.0
+cargo build --locked --release --manifest-path clients\Cargo.toml -p freefall-windows --bin freefall-app --bin freefall-windows --target aarch64-pc-windows-msvc
+.\Start-Freefall.cmd
+```
+
+On an ARM64 PC you can omit `--target aarch64-pc-windows-msvc` to use the host default; Cargo then writes to `clients\target\release` instead of `clients\target\aarch64-pc-windows-msvc\release`.
+
+`Start-Freefall.cmd` looks for Python in `.venv` next to the checkout (or in `..\freefall\.venv`), sets `PYTHONPATH` to this checkout's `src` and starts `freefall-app.exe` from `%FREEFALL_APP%` if set, otherwise `clients\target\release\freefall-app.exe`, otherwise `clients\target\aarch64-pc-windows-msvc\release\freefall-app.exe`. Set `FREEFALL_APP` to run an app built in another folder, or `FREEFALL_PYTHON` to a Python 3.12 that has Freefall installed. The app also finds that venv and this checkout's `src` by itself when `freefall-app.exe` is launched directly, so it does not depend on the launcher's environment. Only one copy runs; launching again brings the window forward.
+
+### Using the Windows app
+
+- **Talking.** Hold **Ctrl+Space** (or press and hold the orange microphone button) while you speak, then release. If another program already owns Ctrl+Space the app falls back to **Ctrl+Shift+Space**, then **Ctrl+Alt+Space**; the key cap in the ask bar always shows the one in use. Audio is recorded locally while you hold; the first time a model or speech choice needs your OK, an in-window consent panel (never a modal dialog) appears **after you release**, before any audio leaves the machine (`Allow` sends the kept recording, `Cancel` discards it; the choice is saved for that provider and speech model). **Stop** during recording discards it, and late audio is ignored.
+- **Typing.** Type in the ask bar and press **Enter** or click the orange **Send ↵** button. Replies, steps and errors appear in the **Now** card. The **Now** row always shows the running state and the saved task model with a readiness dot (for example `OpenCode Go · deepseek-v4.1-flash`, green when its key or ChatGPT sign-in is ready); the empty card repeats that line and clicking it opens Settings. **Stop** is always visible in the card: muted while idle, red while a task runs or Stop is being processed. Clicking it shows `Stopping…` immediately and cancels recording, a pending consent prompt, confirmation, brain startup, the session and held input without waiting for the model; pressing **Esc** twice also stops a task. A reply or `done` summary adds **Copy / Insert / Dismiss** links at the bottom of the card (`Insert` types the answer into the app through the normal safety gate). A second ask while a task is running waits for **Stop** first.
+- **Modes.** Background, Dry-run, Guide and Drive (Drive must be allowed once under the gear, in the same in-window consent panel). In every mode, when the brain asks before a risky action (send, delete, payment, password), a **Cancel / Now** confirmation pill appears near the pointer; the countdown is 3 s and an unanswered countdown means *not done*. Touching the mouse or keyboard takes over the task in Drive and Dry-run; in Background you can keep working in other apps. Pressing **Esc** twice stops the task.
+- **Companion.** While Freefall works, a leaf near the pointer shows the state: Listening rings → Transcribing → Thinking/Working → Paused (waiting for you) → Done or Error. It hides when the task ends.
+- **Models.** The gear opens settings: Task model, Task API key, Speech to text, Voice API key, Private mode, Allow Drive mode, Speak replies, a **Test** button beside each key row, **Connect ChatGPT** and Save. Opening the sheet reloads the saved values; Save writes the normalized model back and shows `Saved ✓` (it refuses while a task is running or a prompt is open). **Test** makes a tiny live request with the draft task model/key; the speech **Test** checks the local runtime/weights or the voice key/configuration without sending audio. **Connect ChatGPT** runs the noninteractive readiness check first and, when Codex is signed out, the official interactive `codex login` in its own console (only when you click it; the startup check is always noninteractive). It shows a specific state (`ChatGPT connected`, `Sign in ChatGPT`, `Install Codex`, `Model not listed`, `Sign-in failed`, `Python missing`, …) with the next step. It fills `chatgpt:gpt-6.1-terra` only when the Task model field is empty or still `fake:demo`; another model and its typed key are never overwritten. Any `vendor:model` works, including `openai-compatible:...` for an OpenAI-compatible server. For OpenCode Go with DeepSeek V4.1 Flash, set `[base_urls] openai-compatible = "https://opencode.ai/inference/go/openai/v1"` in `config.toml`, use Task model `openai-compatible:deepseek-v4.1-flash` (the API model id; `1214` is only OpenCode's picker name) and save the OpenCode key as the Task API key. Keys are stored in Windows Credential Manager as `Freefall:<ENV NAME>`, never in a file.
+- **Speech.** `Speech = Auto` uses `chatgpt:gpt-6.3-astra` for `chatgpt:` models (transcribed through your ChatGPT sign-in via Codex) and otherwise `parakeet:v3`. Pick `parakeet:v3` or `whisper:small` for local offline transcription, another vendor's STT model, or use a separate voice key saved as `Freefall:FREEFALL_VOICE_<VENDOR>_API_KEY` (or set `FREEFALL_VOICE_<VENDOR>_API_KEY`), for example `FREEFALL_VOICE_OPENAI_API_KEY`. The ChatGPT check does not require GPT-6.3 Astra when local or another-API speech is selected.
+- **Settings files and tray.** Settings live in `%APPDATA%\Freefall\app.txt`; CLI brain settings in `%USERPROFILE%\.config\freefall\config.toml`. Left-click the tray icon shows or hides the window; the popover remembers where you dragged it. Right-click the tray icon for **Open Freefall**, **Settings…**, **Launch at login** (writes `Freefall` to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; uses `Start-Freefall.cmd` in a checkout so the venv and brain path work) and **Quit**. Freefall's own windows are excluded from screen capture, so the model never sees them; the popover scales with the display DPI (designed at 125 %, crisp at 100–200 %).
+- **Notes.** The first ask of a session starts the Python brain (a brain you already started on `127.0.0.1:8765` is reused and left running on Quit), so the first voice request can take 10–15 s. Upstream ships an x64, unsigned preview MSI on the [upstream releases page](https://github.com/walidboulanouar/freefall/releases); this fork has no releases yet, and the ARM64 flow here is built from source. CI tests and builds on both Windows x64 and native Windows ARM64 (`windows-11-arm`), including a hashed-lock ARM64 MSI (`Freefall-windows-arm64-msi` artifact on each CI run, unsigned and not published); see `clients/windows/packaging/build-msi.ps1 -Arch arm64`.
+
+## macOS (upstream)
 
 macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). The macOS app and its downloads are maintained **upstream** in [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall): the DMG and one-line installer come from upstream. Windows and Linux are previews: an unsigned x64 Windows MSI and a Linux AppImage are on the [upstream releases page](https://github.com/walidboulanouar/freefall/releases) (this fork has no releases yet). On Windows 11 **ARM64** (Snapdragon), build the Windows app from source — see [Windows (ARM64) from source](#windows-arm64-from-source).
 
@@ -82,37 +131,6 @@ supported provider with a key and may incur charges. It uses your configured mod
 text provider and defaults for the others. To test just one model, use
 `freefall doctor --ping --ping-spec gemini:YOUR_MODEL_ID`. A ping that returns no text within
 20 tokens is inconclusive about model access and appears as a failed check.
-
-## Windows (ARM64) from source
-
-On Windows 11 on ARM64 (Snapdragon) the native Rust app (`freefall-app`) runs with the same Python brain over the loopback WebSocket. It has a light popover like the macOS app, a glass confirmation pill, and a floating companion near the pointer with six states: **Listening** (rings), **Thinking / Transcribing**, **Working**, **Paused**, **Error**, and **Done**.
-
-Requirements: Windows 11 ARM64, Rust with the `aarch64-pc-windows-msvc` target (`rustup target add aarch64-pc-windows-msvc` if it is not installed yet) and the ARM64 MSVC build tools from Visual Studio Build Tools ("Desktop development with C++" plus a Windows 11 SDK), Python 3.12 for ARM64 from python.org (the ARM64 installer; check that `py -3.12 -c "import platform; print(platform.machine())"` prints `ARM64`) and git. For ChatGPT you also need the OpenAI Codex app from the Microsoft Store, signed in with your ChatGPT account.
-
-```powershell
-git clone https://github.com/sourabhrajcodes/freefall freefall
-cd freefall
-rustup target add aarch64-pc-windows-msvc
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e .
-# optional: local, offline speech-to-text on ARM64 (parakeet:v3 / whisper:small)
-.\.venv\Scripts\python.exe -m pip install onnx-asr==0.13.0 onnxruntime==1.32.0
-cargo build --locked --release --manifest-path clients\Cargo.toml -p freefall-windows --bin freefall-app --bin freefall-windows --target aarch64-pc-windows-msvc
-.\Start-Freefall.cmd
-```
-
-On an ARM64 PC you can omit `--target aarch64-pc-windows-msvc` to use the host default; Cargo then writes to `clients\target\release` instead of `clients\target\aarch64-pc-windows-msvc\release`.
-
-`Start-Freefall.cmd` looks for Python in `.venv` next to the checkout (or in `..\freefall\.venv`), sets `PYTHONPATH` to this checkout's `src` and starts `freefall-app.exe` from `%FREEFALL_APP%` if set, otherwise `clients\target\release\freefall-app.exe`, otherwise `clients\target\aarch64-pc-windows-msvc\release\freefall-app.exe`. Set `FREEFALL_APP` to run an app built in another folder, or `FREEFALL_PYTHON` to a Python 3.12 that has Freefall installed. The app also finds that venv and this checkout's `src` by itself when `freefall-app.exe` is launched directly, so it does not depend on the launcher's environment. Only one copy runs; launching again brings the window forward.
-
-- **Talking.** Hold **Ctrl+Space** (or press and hold the orange microphone button) while you speak, then release. If another program already owns Ctrl+Space the app falls back to **Ctrl+Shift+Space**, then **Ctrl+Alt+Space**; the key cap in the ask bar always shows the one in use. Audio is recorded locally while you hold; the first time a model or speech choice needs your OK, an in-window consent panel (never a modal dialog) appears **after you release**, before any audio leaves the machine (`Allow` sends the kept recording, `Cancel` discards it; the choice is saved for that provider and speech model). **Stop** during recording discards it, and late audio is ignored.
-- **Typing.** Type in the ask bar and press **Enter** or click the orange **Send ↵** button. Replies, steps and errors appear in the **Now** card. The **Now** row always shows the running state and the saved task model with a readiness dot (for example `OpenCode Go · deepseek-v4.1-flash`, green when its key or ChatGPT sign-in is ready); the empty card repeats that line and clicking it opens Settings. **Stop** is always visible in the card: muted while idle, red while a task runs or Stop is being processed. Clicking it shows `Stopping…` immediately and cancels recording, a pending consent prompt, confirmation, brain startup, the session and held input without waiting for the model; pressing **Esc** twice also stops a task. A reply or `done` summary adds **Copy / Insert / Dismiss** links at the bottom of the card (`Insert` types the answer into the app through the normal safety gate). A second ask while a task is running waits for **Stop** first.
-- **Modes.** Background, Dry-run, Guide and Drive (Drive must be allowed once under the gear, in the same in-window consent panel). In every mode, when the brain asks before a risky action (send, delete, payment, password), a **Cancel / Now** confirmation pill appears near the pointer; the countdown is 3 s and an unanswered countdown means *not done*. Touching the mouse or keyboard takes over the task in Drive and Dry-run; in Background you can keep working in other apps. Pressing **Esc** twice stops the task.
-- **Companion.** While Freefall works, a leaf near the pointer shows the state: Listening rings → Transcribing → Thinking/Working → Paused (waiting for you) → Done or Error. It hides when the task ends.
-- **Models.** The gear opens settings: Task model, Task API key, Speech to text, Voice API key, Private mode, Allow Drive mode, Speak replies, a **Test** button beside each key row, **Connect ChatGPT** and Save. Opening the sheet reloads the saved values; Save writes the normalized model back and shows `Saved ✓` (it refuses while a task is running or a prompt is open). **Test** makes a tiny live request with the draft task model/key; the speech **Test** checks the local runtime/weights or the voice key/configuration without sending audio. **Connect ChatGPT** runs the noninteractive readiness check first and, when Codex is signed out, the official interactive `codex login` in its own console (only when you click it; the startup check is always noninteractive). It shows a specific state (`ChatGPT connected`, `Sign in ChatGPT`, `Install Codex`, `Model not listed`, `Sign-in failed`, `Python missing`, …) with the next step. It fills `chatgpt:gpt-6.1-terra` only when the Task model field is empty or still `fake:demo`; another model and its typed key are never overwritten. Any `vendor:model` works, including `openai-compatible:...` for an OpenAI-compatible server. For OpenCode Go with DeepSeek V4.1 Flash, set `[base_urls] openai-compatible = "https://opencode.ai/inference/go/openai/v1"` in `config.toml`, use Task model `openai-compatible:deepseek-v4.1-flash` (the API model id; `1214` is only OpenCode's picker name) and save the OpenCode key as the Task API key. Keys are stored in Windows Credential Manager as `Freefall:<ENV NAME>`, never in a file.
-- **Speech.** `Speech = Auto` uses `chatgpt:gpt-6.3-astra` for `chatgpt:` models (transcribed through your ChatGPT sign-in via Codex) and otherwise `parakeet:v3`. Pick `parakeet:v3` or `whisper:small` for local offline transcription, another vendor's STT model, or use a separate voice key saved as `Freefall:FREEFALL_VOICE_<VENDOR>_API_KEY` (or set `FREEFALL_VOICE_<VENDOR>_API_KEY`), for example `FREEFALL_VOICE_OPENAI_API_KEY`. The ChatGPT check does not require GPT-6.3 Astra when local or another-API speech is selected.
-- **Settings files and tray.** Settings live in `%APPDATA%\Freefall\app.txt`; CLI brain settings in `%USERPROFILE%\.config\freefall\config.toml`. Left-click the tray icon shows or hides the window; the popover remembers where you dragged it. Right-click the tray icon for **Open Freefall**, **Settings…**, **Launch at login** (writes `Freefall` to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; uses `Start-Freefall.cmd` in a checkout so the venv and brain path work) and **Quit**. Freefall's own windows are excluded from screen capture, so the model never sees them; the popover scales with the display DPI (designed at 125 %, crisp at 100–200 %).
-- **Notes.** The first ask of a session starts the Python brain (a brain you already started on `127.0.0.1:8765` is reused and left running on Quit), so the first voice request can take 10–15 s. Upstream ships an x64, unsigned preview MSI on the [upstream releases page](https://github.com/walidboulanouar/freefall/releases); this fork has no releases yet, and the ARM64 flow here is built from source. CI tests and builds on both Windows x64 and native Windows ARM64 (`windows-11-arm`), including a hashed-lock ARM64 MSI (`Freefall-windows-arm64-msi` artifact on each CI run, unsigned and not published); see `clients/windows/packaging/build-msi.ps1 -Arch arm64`.
 
 ## How it works
 

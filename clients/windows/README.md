@@ -1,5 +1,7 @@
 # Freefall for Windows
 
+[Build and test the Windows installer](packaging/README.md) · [Repository map](../../REPOSITORY.md)
+
 The Windows client: the shared Rust core (`../core`) plus real Windows
 backends. One binary, `freefall-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.
