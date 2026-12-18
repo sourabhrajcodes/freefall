@@ -222,7 +222,7 @@ for explicit sign-in, `--no-speech` when local speech is selected),
 The upstream `local-stt` extra pins `onnxruntime==1.23.2`, which has no
 Windows ARM64 wheel; install `onnx-asr==0.13.0` and `onnxruntime==1.32.0`
 exactly as above for `parakeet:v3` / `whisper:small`. Both MSIs are unsigned
-previews built by CI (this fork has no releases yet): `msi` builds x64 on
+previews built by CI. Get the [ARM64 installer](../../README.md#freefall-for-windows-11-arm64) from this fork. In CI, `msi` builds x64 on
 `windows-latest` and `msi-arm64` builds ARM64 natively on `windows-11-arm`.
 
 ## What each part does

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="36" viewBox="0 0 400 36" role="img" aria-label="Download Freefall for Windows ARM64">
+  <rect width="400" height="36" fill="#000"/>
+  <rect width="138" height="36" fill="#555"/>
+  <path fill="#fff" d="M14 10h7v7h-7zm9 0h7v7h-7zm-9 9h7v7h-7zm9 0h7v7h-7z"/>
+  <g fill="#fff" font-family="Verdana,Arial,sans-serif" font-size="12" text-anchor="middle" letter-spacing="1.2">
+    <text x="84" y="22.5">DOWNLOAD</text>
+    <text x="269" y="22.5" font-weight="bold">FREEFALL FOR WINDOWS ARM64</text>
+  </g>
+</svg>

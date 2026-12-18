@@ -14,6 +14,11 @@
 
 # Freefall for Windows 11 ARM64
 
+<p align="center">
+  <a href="https://github.com/sourabhrajcodes/freefall/releases/download/windows-arm64-0.2.0/Freefall-0.2.0-arm64.msi"><img src="assets/download-windows-arm64.svg" width="400" alt="Download Freefall for Windows 11 ARM64 (MSI)"></a><br>
+  <sub>0.2.0 preview · Unsigned MSI · <a href="https://github.com/sourabhrajcodes/freefall/releases/tag/windows-arm64-0.2.0">Release notes and SHA-256</a></sub>
+</p>
+
 Ask Freefall to help with a task on your screen by typing or holding **Ctrl+Space** while you speak. Start in **Dry-run** to review what the agent would do.
 
 This fork of [Freefall](https://github.com/walidboulanouar/freefall) focuses on the native Windows ARM64 client. The animation shows the upstream macOS app.
@@ -31,7 +36,7 @@ This fork of [Freefall](https://github.com/walidboulanouar/freefall) focuses on 
 | Install the upstream Mac app | [macOS instructions](#macos-upstream) |
 | Find code, settings or generated files | [Repository map](REPOSITORY.md) |
 
-If you already have a trusted MSI, install it and open **Freefall App** from Start. The MSI includes Python. The developer tools below are only for building from source.
+Check **Settings → System → About** for an ARM-based processor. Download the MSI above, verify its SHA-256 against the release notes, install it and open **Freefall App** from Start. The MSI includes Python. The developer tools below are only for building from source.
 
 ## Windows (ARM64) from source
 
@@ -69,11 +74,11 @@ On an ARM64 PC you can omit `--target aarch64-pc-windows-msvc` to use the host d
 - **Models.** The gear opens settings: Task model, Task API key, Speech to text, Voice API key, Private mode, Allow Drive mode, Speak replies, a **Test** button beside each key row, **Connect ChatGPT** and Save. Opening the sheet reloads the saved values; Save writes the normalized model back and shows `Saved ✓` (it refuses while a task is running or a prompt is open). **Test** makes a tiny live request with the draft task model/key; the speech **Test** checks the local runtime/weights or the voice key/configuration without sending audio. **Connect ChatGPT** runs the noninteractive readiness check first and, when Codex is signed out, the official interactive `codex login` in its own console (only when you click it; the startup check is always noninteractive). It shows a specific state (`ChatGPT connected`, `Sign in ChatGPT`, `Install Codex`, `Model not listed`, `Sign-in failed`, `Python missing`, …) with the next step. It fills `chatgpt:gpt-6.1-terra` only when the Task model field is empty or still `fake:demo`; another model and its typed key are never overwritten. Any `vendor:model` works, including `openai-compatible:...` for an OpenAI-compatible server. For OpenCode Go with DeepSeek V4.1 Flash, set `[base_urls] openai-compatible = "https://opencode.ai/inference/go/openai/v1"` in `config.toml`, use Task model `openai-compatible:deepseek-v4.1-flash` (the API model id; `1214` is only OpenCode's picker name) and save the OpenCode key as the Task API key. Keys are stored in Windows Credential Manager as `Freefall:<ENV NAME>`, never in a file.
 - **Speech.** `Speech = Auto` uses `chatgpt:gpt-6.3-astra` for `chatgpt:` models (transcribed through your ChatGPT sign-in via Codex) and otherwise `parakeet:v3`. Pick `parakeet:v3` or `whisper:small` for local offline transcription, another vendor's STT model, or use a separate voice key saved as `Freefall:FREEFALL_VOICE_<VENDOR>_API_KEY` (or set `FREEFALL_VOICE_<VENDOR>_API_KEY`), for example `FREEFALL_VOICE_OPENAI_API_KEY`. The ChatGPT check does not require GPT-6.3 Astra when local or another-API speech is selected.
 - **Settings files and tray.** Settings live in `%APPDATA%\Freefall\app.txt`; CLI brain settings in `%USERPROFILE%\.config\freefall\config.toml`. Left-click the tray icon shows or hides the window; the popover remembers where you dragged it. Right-click the tray icon for **Open Freefall**, **Settings…**, **Launch at login** (writes `Freefall` to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; uses `Start-Freefall.cmd` in a checkout so the venv and brain path work) and **Quit**. Freefall's own windows are excluded from screen capture, so the model never sees them; the popover scales with the display DPI (designed at 125 %, crisp at 100–200 %).
-- **Notes.** The first ask of a session starts the Python brain (a brain you already started on `127.0.0.1:8765` is reused and left running on Quit), so the first voice request can take 10–15 s. Upstream ships an x64, unsigned preview MSI on the [upstream releases page](https://github.com/walidboulanouar/freefall/releases); this fork has no releases yet, and the ARM64 flow here is built from source. CI tests and builds on both Windows x64 and native Windows ARM64 (`windows-11-arm`), including a hashed-lock ARM64 MSI (`Freefall-windows-arm64-msi` artifact on each CI run, unsigned and not published); see `clients/windows/packaging/build-msi.ps1 -Arch arm64`.
+- **Notes.** The first ask of a session starts the Python brain (a brain you already started on `127.0.0.1:8765` is reused and left running on Quit), so the first voice request can take 10–15 s. See the [installer guide](clients/windows/packaging/README.md) for build and test instructions.
 
 ## macOS (upstream)
 
-macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). The macOS app and its downloads are maintained **upstream** in [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall): the DMG and one-line installer come from upstream. Windows and Linux are previews: an unsigned x64 Windows MSI and a Linux AppImage are on the [upstream releases page](https://github.com/walidboulanouar/freefall/releases) (this fork has no releases yet). On Windows 11 **ARM64** (Snapdragon), build the Windows app from source — see [Windows (ARM64) from source](#windows-arm64-from-source).
+macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). The macOS app and its downloads are maintained **upstream** in [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall): the DMG and one-line installer come from upstream.
 
 <p>
   <sub><b>Upstream</b> macOS download (not this fork):</sub><br>
@@ -540,7 +545,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 **The app says it cannot find its brain.** Run `make app` in the Freefall folder (it records where the brain lives), then click Retry. `make doctor` explains anything else that is missing.
 
-**Windows or Linux?** In preview. Freefall runs on macOS 14 or later, and v0.2.0 adds a Windows preview (an MSI installer, not signed yet) and a Linux preview (an AppImage for X11 and Wayland), published by upstream on the [upstream releases page](https://github.com/walidboulanouar/freefall/releases); this fork has no releases yet. Windows 11 ARM64 can run the Windows app built from source — see [Windows (ARM64) from source](#windows-arm64-from-source). Both still need more testing on real machines, so expect rough edges and please report what you find.
+**Windows or Linux?** Use the [Windows 11 ARM64 download](#freefall-for-windows-11-arm64) above. The [upstream releases](https://github.com/walidboulanouar/freefall/releases) offer Windows x64 and Linux previews.
 
 <a id="intel-mac"></a>**Intel Mac?** Not supported in v0.2.0, and not tested. `Freefall-macOS.dmg` is built for Apple silicon only. A source install (`make app`) stops at the `cryptography` package: since version 49 it ships no ready-made wheel for Intel Macs, so pip builds it, which needs a Rust toolchain and OpenSSL 3 (macOS only has LibreSSL). Freefall does not pin an older `cryptography` because those versions have known security advisories. To try anyway, at your own risk: install Rust with [rustup](https://rustup.rs) and OpenSSL 3 (for example Homebrew's `openssl@3` formula), then run `export OPENSSL_DIR="$(brew --prefix openssl@3)"` and `make app` (the [cryptography install docs](https://cryptography.io/en/latest/installation/#building-cryptography-on-macos) have the details). Other parts may still not work on an Intel Mac.
 
