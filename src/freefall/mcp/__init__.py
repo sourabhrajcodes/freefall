@@ -9,8 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.server import Settings
+from mcp.server import MCPServer
 from mcp.types import ImageContent, TextContent
 from starlette.responses import Response
 from pydantic import BaseModel, Field
@@ -21,13 +20,23 @@ from ..server import Session, socket_path
 Mode = Literal["dry-run", "background", "drive", "guide"]
 
 
-class LocalHTTP(FastMCP):
-    def streamable_http_app(self):
+class LocalHTTP(MCPServer):
+    def __init__(self, *args, host="127.0.0.1", port=8766, **kwargs):
+        self._host = host
+        self._port = port
+        super().__init__(*args, **kwargs)
+
+    def _http_kwargs(self, kwargs):
+        kwargs.setdefault("host", self._host)
+        kwargs.setdefault("stateless_http", True)
+        return kwargs
+
+    def streamable_http_app(self, **kwargs):
         token = os.environ.get("FREEFALL_MCP_TOKEN", "")
         if len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token:
             raise ValueError("Set FREEFALL_MCP_TOKEN to a random token (32+ printable ASCII characters, no spaces)")
         expected = ("Bearer " + token).encode()
-        app = super().streamable_http_app()
+        app = super().streamable_http_app(**self._http_kwargs(kwargs))
 
         def authenticate(next_app):
             async def handle(scope, receive, send):
@@ -43,6 +52,10 @@ class LocalHTTP(FastMCP):
 
         app.add_middleware(authenticate)
         return app
+
+    async def run_streamable_http_async(self, **kwargs):
+        self._http_kwargs(kwargs).setdefault("port", self._port)
+        await super().run_streamable_http_async(**kwargs)
 
 
 class Decision(BaseModel):
@@ -121,16 +134,11 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         finally:
             await bridge.close()
 
-    # Resolve the SDK lifespan forward reference before settings validation.
-    Settings.model_rebuild()
-    server = LocalHTTP if http else FastMCP
-    m = server(
-        "freefall",
-        host=host,
-        port=port,
-        stateless_http=http,
-        lifespan=None if http else lifespan,
-    )
+    # Transport settings live on the app/run methods in mcp 2.x, not the constructor.
+    if http:
+        m = LocalHTTP("freefall", host=host, port=port)
+    else:
+        m = MCPServer("freefall", lifespan=lifespan)
 
     @m.tool()
     async def freefall_observe():
@@ -139,7 +147,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         jpeg = data.pop("jpeg")
         return [
             TextContent(type="text", text=json.dumps(data)),
-            ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
+            ImageContent(type="image", data=jpeg, mime_type="image/jpeg"),
         ]
 
     @m.tool()
