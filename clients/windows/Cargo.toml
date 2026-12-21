@@ -32,10 +32,10 @@ serde_json.workspace = true
 
 # Microsoft's own projection of the Windows API, pinned exactly (Cargo.lock
 # holds every transitive crate with its checksum). Only the features used.
-# Checked: 0.62.2, published 2025-10-06 by Microsoft (microsoft/windows-rs),
+# Checked: 0.101.0, published 2026-11-30 by Microsoft (microsoft/windows-rs),
 # MIT OR Apache-2.0, no build script in `windows` itself.
 [target.'cfg(windows)'.dependencies.windows]
-version = "=0.62.2"
+version = "=0.101.0"
 features = [
     "Foundation",
     "Graphics",
