@@ -3,6 +3,7 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
+import time
 import uuid
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
@@ -99,27 +100,53 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
-        self.timing = StreamTiming()
-        async for ev in sse_json(
-            f"{self.base_url}/chat/completions",
-            headers=self.headers(),
-            payload=self.payload(messages, images, max_tokens),
-            timing=self.timing,
-            base_url=self.base_url,
-        ):
-            if "error" in ev:
-                err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
-            for choice in ev.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
-                if text:
-                    self.timing.mark_token()
-                    yield text
-            usage = ev.get("usage")
-            if usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
+        budget = max_tokens
+        started = time.monotonic()
+        total_in = total_out = 0
+        for attempt in range(3):
+            self.timing = StreamTiming()
+            got_text = False
+            hit_limit = False
+            async for ev in sse_json(
+                f"{self.base_url}/chat/completions",
+                headers=self.headers(),
+                payload=self.payload(messages, images, budget),
+                timing=self.timing,
+                base_url=self.base_url,
+            ):
+                if "error" in ev:
+                    err = ev["error"]
+                    msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                    raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
+                for choice in ev.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    text = delta.get("content")
+                    if text:
+                        got_text = True
+                        self.timing.mark_token()
+                        yield text
+                    if choice.get("finish_reason") == "length":
+                        hit_limit = True
+                usage = ev.get("usage")
+                if usage:
+                    total_in += usage.get("prompt_tokens") or 0
+                    total_out += usage.get("completion_tokens") or 0
+                    self.timing.input_tokens = total_in
+                    self.timing.output_tokens = total_out
+            # Reasoning models served over this API can spend the whole
+            # max_tokens budget on hidden reasoning_content and end at the
+            # token limit with no text at all (one DeepSeek V4.1 Flash turn
+            # reasoned through 3,600 tokens and answered nothing). Retry only
+            # when the reply really hit the limit, with more room, keeping
+            # the tokens billed by earlier attempts and never shrinking an
+            # explicitly larger budget.
+            if got_text or not hit_limit or attempt == 2:
+                break
+            budget = min(max(budget * 4, 4096), max(16384, budget))
+        if total_in or total_out:
+            self.timing.input_tokens = total_in
+            self.timing.output_tokens = total_out
+        self.timing.request_start = started
         self.timing.mark_done()
 
 

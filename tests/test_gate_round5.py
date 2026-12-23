@@ -42,7 +42,8 @@ def test_a_typed_backtab_or_escape_then_space_asks(monkeypatch, ch):
 def test_backtab_or_escape_then_a_space_in_the_same_text_asks(monkeypatch, ch):
     line = f'type #3 "Jev{ch} Bob"'
     ran, asked = run(monkeypatch, [SEARCH, DELETE], [f'{line}\ndone "x"\n'])
-    assert asked == [f"{line} {UNKNOWN}"], asked
+    # Typed text is masked in the confirmation summary (8 characters).
+    assert asked == [f'type #3 "8 characters" {UNKNOWN}'], asked
 
 
 def test_a_line_break_still_keeps_the_typed_field(monkeypatch):

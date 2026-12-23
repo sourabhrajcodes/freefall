@@ -569,11 +569,26 @@ fn line_tail(line: &str) -> &str {
 
 /// Plain words for a command line ("click 712 116" -> "Clicked"), as the
 /// macOS app's `Step.words`. An unparsable line is shown trimmed as written.
+fn typed_words(text: &str) -> String {
+    let n = text.chars().count();
+    format!("Typed {n} character{}", if n == 1 { "" } else { "s" })
+}
+
+/// A step line safe to keep in the card/history: typed text may be a
+/// password or code, so only the command and its length are kept.
+pub fn shown_step_line(line: &str) -> String {
+    match lines::parse(line) {
+        Ok(Line::Type { text }) => format!("type \"{} characters\"", text.chars().count()),
+        Ok(Line::TypeElement { n, text }) => format!("type #{n} \"{} characters\"", text.chars().count()),
+        _ => line.to_string(),
+    }
+}
+
 pub fn step_words(line: &str) -> String {
     let raw = line.trim();
     match lines::parse(line) {
-        Ok(Line::Type { text }) => format!("Typed \"{}\"", shorten(&text)),
-        Ok(Line::TypeElement { text, .. }) => format!("Typed \"{}\"", shorten(&text)),
+        Ok(Line::Type { text }) => typed_words(&text),
+        Ok(Line::TypeElement { text, .. }) => typed_words(&text),
         Ok(Line::Click { .. }) => "Clicked".into(),
         Ok(Line::Double { .. }) => "Double-clicked".into(),
         Ok(Line::Drag { .. }) => "Dragged".into(),
@@ -717,8 +732,9 @@ impl CardModel {
     /// A command is about to run: reuse its row (a waiting one, say) or add it.
     pub fn apply_step_start(&mut self, ev: &StepEvent) {
         let text = step_words(&ev.line);
+        let line = shown_step_line(&ev.line);
         if let Some(s) = self.steps.iter_mut().find(|s| s.id == ev.cmd_id) {
-            s.line = ev.line.clone();
+            s.line = line;
             s.text = text;
             s.status = StepStatus::Active;
             s.ok = true;
@@ -730,7 +746,7 @@ impl CardModel {
         }
         self.steps.push(CardStep {
             id: ev.cmd_id.clone(),
-            line: ev.line.clone(),
+            line,
             text,
             status: StepStatus::Active,
             ok: true,
@@ -763,7 +779,7 @@ impl CardModel {
         }
         self.steps.push(CardStep {
             id: ev.cmd_id.clone(),
-            line: ev.line.clone(),
+            line: shown_step_line(&ev.line),
             text: step_words(&ev.line),
             status,
             ok: ev.ok,
@@ -1136,6 +1152,26 @@ pub fn modes(drive_allowed: bool) -> Vec<Mode> {
     m
 }
 
+/// The mode a session really gets, as on macOS (`BrainLaunch.effectiveMode`).
+/// The Demo model (`fake:*`) is a fixed script that clicks and types blindly:
+/// it only ever gets Dry-run, or Guide (which never acts). Drive needs the
+/// person's consent; without it the session drops to Background.
+pub fn effective_mode(requested: Mode, model: &str, drive_allowed: bool) -> Mode {
+    let scripted = model.split(':').next() == Some("fake");
+    if scripted {
+        return if requested == Mode::Guide {
+            Mode::Guide
+        } else {
+            Mode::DryRun
+        };
+    }
+    if requested == Mode::Drive && !drive_allowed {
+        Mode::Background
+    } else {
+        requested
+    }
+}
+
 pub fn mode_name(m: Mode) -> &'static str {
     match m {
         Mode::DryRun => "Dry-run: plans, clicks nothing",
@@ -1404,6 +1440,35 @@ mod tests {
     }
 
     #[test]
+    fn demo_never_gets_a_mode_that_acts() {
+        // The scripted Demo model clicks and types blindly: only Guide (which
+        // never acts) or Dry-run, whatever the picker says (macOS effectiveMode).
+        assert_eq!(effective_mode(Mode::Background, DEMO_MODEL, true), Mode::DryRun);
+        assert_eq!(effective_mode(Mode::Drive, DEMO_MODEL, true), Mode::DryRun);
+        assert_eq!(effective_mode(Mode::DryRun, DEMO_MODEL, true), Mode::DryRun);
+        assert_eq!(effective_mode(Mode::Guide, DEMO_MODEL, true), Mode::Guide);
+        // Any fake:* test model is scripted too.
+        assert_eq!(effective_mode(Mode::Background, "fake:other", true), Mode::DryRun);
+        // Real models keep what the person chose; Drive still needs consent.
+        assert_eq!(
+            effective_mode(Mode::Background, "openai:gpt-6", false),
+            Mode::Background
+        );
+        assert_eq!(effective_mode(Mode::Guide, "openai:gpt-6", false), Mode::Guide);
+        assert_eq!(effective_mode(Mode::Drive, "openai:gpt-6", true), Mode::Drive);
+        assert_eq!(effective_mode(Mode::Drive, "openai:gpt-6", false), Mode::Background);
+        // A provider whose model name merely contains "fake" is not scripted.
+        assert_eq!(
+            effective_mode(Mode::Background, "openai:fake-model", false),
+            Mode::Background
+        );
+        assert_eq!(
+            effective_mode(Mode::Drive, "openai-compatible:fake:demo", true),
+            Mode::Drive
+        );
+    }
+
+    #[test]
     fn whisper_local_needs_a_model_name() {
         assert!(!local_speech("whisper-local:"));
         assert!(!valid_speech("whisper-local:"));
@@ -1537,10 +1602,13 @@ mod tests {
 
     #[test]
     fn step_words_turns_lines_into_plain_words() {
-        assert_eq!(step_words(r#"type "Jev""#), r#"Typed "Jev""#);
-        assert_eq!(step_words(r#"type #2 "Jev""#), r#"Typed "Jev""#);
+        // Typed text can be a secret: only its length is shown or kept.
+        assert_eq!(step_words(r#"type "Jev""#), "Typed 3 characters");
+        assert_eq!(step_words(r#"type #2 "Jev""#), "Typed 3 characters");
         let long = format!("type \"{}\"", "a".repeat(50));
-        assert_eq!(step_words(&long), format!("Typed \"{}…\"", "a".repeat(40)));
+        assert_eq!(step_words(&long), "Typed 50 characters");
+        assert_eq!(shown_step_line(r#"type "hunter2""#), r#"type "7 characters""#);
+        assert_eq!(shown_step_line("click 10 20"), "click 10 20");
         assert_eq!(step_words("click 712 116"), "Clicked");
         assert_eq!(step_words("double 1 2"), "Double-clicked");
         assert_eq!(step_words("drag 1 2 3 4"), "Dragged");

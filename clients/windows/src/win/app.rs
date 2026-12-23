@@ -49,8 +49,8 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_REPLACESEL, EM_SETSEL, ODS_SELECTED, ShowScrollBar};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture, VK_CONTROL,
-    VK_RETURN, VK_SPACE,
+    GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture, SetCapture,
+    VK_CONTROL, VK_RETURN, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -60,6 +60,17 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::app::{self, Settings, TargetChoice, ToUi, ToWorker};
 use crate::win;
+
+/// UI-preview and test switches (FREEFALL_UI_*): debug builds only, so a
+/// release/MSI build cannot be told to include Freefall's own windows in
+/// captures, fake a disclosure, or start demo tasks.
+fn dev_env(name: &str) -> Option<std::ffi::OsString> {
+    if cfg!(debug_assertions) {
+        std::env::var_os(name)
+    } else {
+        None
+    }
+}
 use freefall_client_core::privacy::{self, CaptureScope, TargetBinding};
 
 const WM_FLUSH_PAINT: u32 = WM_APP + 4;
@@ -397,6 +408,18 @@ thread_local! {
     static CONFIRM_POS: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     /// The popover has been placed at its first-show spot; later opens keep its position.
     static MAIN_PLACED: Cell<bool> = const { Cell::new(false) };
+    /// The window that was in front when the confirmation pill appeared; focus
+    /// is restored to it after Now/Cancel so the next key command reaches the
+    /// app the task is driving, not Freefall.
+    static CONFIRM_PREV: Cell<isize> = const { Cell::new(0) };
+    /// Where the pointer was when the pill appeared. Clicking Now/Cancel moves
+    /// it onto the pill, and it is put back afterwards: Blender routes keys to
+    /// the editor under the pointer, and without this each pill also walked
+    /// the next one toward the screen corner whenever the agent confirmed.
+    static CONFIRM_POINTER: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    /// Which pill button (if any) a mouse-down pressed on the confirmation
+    /// window; answered on the matching mouse-up, never mid-click.
+    static CONFIRM_PRESS: Cell<i32> = const { Cell::new(0) };
 }
 
 /// The window state, unless a handler up the stack has it: setting a
@@ -716,6 +739,7 @@ fn brain_up() -> bool {
 /// dropped or when the app exits for any reason (a venv's python.exe is a
 /// launcher that starts the real interpreter as a child).
 struct Brain {
+    token: freefall_client_core::owner::OwnerToken,
     child: Child,
     job: HANDLE,
 }
@@ -773,6 +797,7 @@ fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi), stop: &AtomicBool) -> Re
     )?;
     ui(ToUi::Status("Starting the brain".into()));
     let mut cmd = Command::new(python);
+    let token = freefall_client_core::owner::new_token()?;
     cmd.args(args).args(["--stt", settings.speech_model()]);
     cmd.env("FREEFALL_EXPLICIT_SPEECH", "1");
     cmd.env("FREEFALL_STT_EARLY", "off"); // audio arrives as one completed utterance
@@ -789,6 +814,31 @@ fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi), stop: &AtomicBool) -> Re
         cmd.env("PYTHONPATH", root.join("src"));
         cmd.env("PYTHONSAFEPATH", "1");
     }
+    // Do not hand the brain API keys of providers the user did not select:
+    // only the task and speech key env vars (plus other non-secret config)
+    // are inherited; the selected keys come from Credential Manager below.
+    let mut selected_envs: Vec<String> = Vec::new();
+    if let Some(env) = app::speech_key(settings.speech_model()) {
+        selected_envs.push(env);
+    }
+    if let Some(env) = app::key_env(&settings.model) {
+        selected_envs.push(env.to_string());
+    }
+    for (k, _) in std::env::vars_os() {
+        let name = k.to_string_lossy();
+        // Windows env names are case-insensitive: a lowercase *_api_key must
+        // be stripped too, and a selected key kept whatever its case.
+        let upper = name.to_ascii_uppercase();
+        let secret_like = ["_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD"]
+            .iter()
+            .any(|suffix| upper.ends_with(suffix));
+        if secret_like && !selected_envs.iter().any(|e| e.eq_ignore_ascii_case(&name)) {
+            cmd.env_remove(&k);
+        }
+    }
+    // Set the fresh owner token after the cleanup so an inherited
+    // FREEFALL_OWNER_TOKEN can never remove it again.
+    cmd.env("FREEFALL_OWNER_TOKEN", token.as_str());
     if let Some(env) = app::speech_key(settings.speech_model())
         && let Some(key) = read_key(&env)
     {
@@ -812,7 +862,7 @@ fn ensure_brain(settings: &Settings, ui: &dyn Fn(ToUi), stop: &AtomicBool) -> Re
             return Err(format!("brain: {e}"));
         }
     };
-    let mut brain = Brain { child, job };
+    let mut brain = Brain { child, job, token };
     use std::os::windows::io::AsRawHandle;
     // SAFETY: the child's process handle, alive while `brain.child` is. The
     // launcher's own children start after this and join the job too.
@@ -857,6 +907,12 @@ fn resolve_target(s: &Settings, front: Option<isize>) -> Result<Option<(TargetBi
     }
 }
 
+/// Reported to the brain as `frames_held` while Windows owns the input desktop.
+const SECURE_DESKTOP_HELD: &str =
+    "Windows is asking for permission (UAC) or showing the sign-in screen; answer it there and Freefall continues";
+/// Shown once in the card while that prompt is up.
+const SECURE_DESKTOP_NOTE: &str = "Windows is asking for permission (UAC) or showing the sign-in screen. Answer it there; Freefall will continue after.";
+
 /// Owns the session: connects on the first ask, runs tasks, sends frames
 /// while a task runs, and forwards what the window shows.
 fn worker(
@@ -887,6 +943,10 @@ fn worker(
     let mut front: Option<isize> = None;
     let mut bound: Option<TargetBinding> = None;
     let mut last_frame = Instant::now();
+    // While Windows owns the input desktop (UAC / sign-in), frames are held:
+    // the brain waits instead of acting on a stale screenshot.
+    let mut frames_held = false;
+    let mut last_capture_err: Option<String> = None;
     let connect = |settings: &Settings,
                    brain: &mut Option<Brain>,
                    target: Option<&(TargetBinding, String)>|
@@ -900,12 +960,14 @@ fn worker(
         if stop_requested.load(Ordering::Relaxed) {
             return Err(String::new());
         }
+        // Demo is a fixed script: it never acts (Dry-run or Guide), as on macOS.
+        let mode = app::effective_mode(settings.mode, &settings.model, settings.drive_allowed);
         let mut cfg = ClientConfig::new(crate::CLIENT_NAME);
-        cfg.mode = settings.mode;
-        cfg.drive_consent = settings.drive_allowed && settings.mode == Mode::Drive;
+        cfg.mode = mode;
+        cfg.drive_consent = settings.drive_allowed && mode == Mode::Drive;
         cfg.confirm = ConfirmPolicy::Ask;
         let t = WsTransport::connect(app::BRAIN_URL, Duration::from_secs(5))?;
-        let backends = win::backends(target.map(|(b, _)| *b), settings.mode == Mode::Background)?;
+        let backends = win::backends(target.map(|(b, _)| *b), mode == Mode::Background)?;
         if let Some((binding, name)) = target {
             let displays = backends.capture.displays();
             let display = match displays.as_slice() {
@@ -945,7 +1007,7 @@ fn worker(
         }));
         let show_step = ui.clone();
         c.set_step_observer(Box::new(move |ev| show_step(ToUi::Step(ev))));
-        let created = c.start(Duration::from_secs(5))?;
+        let created = c.start_with_owner(Duration::from_secs(10), brain.as_ref().map(|b| &b.token))?;
         if stop_requested.load(Ordering::Relaxed) {
             c.release_input();
             return Err(String::new());
@@ -958,6 +1020,10 @@ fn worker(
         Ok(c)
     };
     loop {
+        if client.is_none() {
+            frames_held = false;
+            last_capture_err = None;
+        }
         let msg = match client {
             Some(_) => rx.try_recv().ok(),
             None => match rx.recv() {
@@ -968,9 +1034,9 @@ fn worker(
         // (Re)connect when there is no session or it works in another app.
         // False when the connection failed or Stop interrupted startup; the
         // caller ends the card with Idle in that case.
-        let start = |client: &mut Option<Client<WsTransport>>,
-                     brain: &mut Option<Brain>,
-                     bound: &mut Option<TargetBinding>|
+        let mut start = |client: &mut Option<Client<WsTransport>>,
+                         brain: &mut Option<Brain>,
+                         bound: &mut Option<TargetBinding>|
          -> bool {
             if stop_requested.load(Ordering::Relaxed) {
                 return false;
@@ -992,6 +1058,8 @@ fn worker(
                 if let Some(mut old) = client.take() {
                     old.release_input();
                 }
+                frames_held = false;
+                last_capture_err = None;
                 ui(ToUi::Connected(false));
             }
             if client.is_none() {
@@ -1032,7 +1100,10 @@ fn worker(
                         c.send_text(&text)
                     };
                     match send() {
-                        Ok(()) => (active, task_started, last_frame) = (true, false, Instant::now()),
+                        Ok(()) => {
+                            last_capture_err = None;
+                            (active, task_started, last_frame) = (true, false, Instant::now());
+                        }
                         Err(e) => {
                             ui(ToUi::Line(e));
                             if let Some(mut c) = client.take() {
@@ -1071,7 +1142,10 @@ fn worker(
                         c.end_audio(pointer)
                     };
                     match send() {
-                        Ok(()) => (active, task_started, last_frame) = (true, false, Instant::now()),
+                        Ok(()) => {
+                            last_capture_err = None;
+                            (active, task_started, last_frame) = (true, false, Instant::now());
+                        }
                         Err(e) => {
                             ui(ToUi::Line(format!("Error: {e}")));
                             if let Some(mut c) = client.take() {
@@ -1194,6 +1268,15 @@ fn worker(
                 if ended || idle || error {
                     active = false;
                     task_started = false;
+                    // A hold belongs to the running task: let it go at the end
+                    // instead of probing the desktop forever on an idle session.
+                    if frames_held {
+                        frames_held = false;
+                        last_capture_err = None;
+                        if let Some(c) = client.as_mut() {
+                            let _ = c.send_frames_held(None);
+                        }
+                    }
                     ui(ToUi::Idle);
                 }
                 if let Some(u) = app::describe(&event) {
@@ -1211,13 +1294,41 @@ fn worker(
                 continue;
             }
         }
-        if active && last_frame.elapsed() >= Duration::from_secs(1) {
-            if let Some(c) = client.as_mut()
-                && let Err(e) = c.capture_once()
-            {
-                ui(ToUi::Line(e));
-            }
+        if last_frame.elapsed() >= Duration::from_secs(1) {
             last_frame = Instant::now();
+            if let Some(c) = client.as_mut()
+                && (active || frames_held)
+            {
+                if crate::win::probe::secure_desktop() {
+                    // A UAC prompt, sign-in or lock screen: capture fails and
+                    // synthetic input cannot reach it. Tell the brain to hold
+                    // frames (it waits rather than acting on an old screen)
+                    // and tell the user, once, what Windows is waiting for.
+                    if !frames_held {
+                        frames_held = true;
+                        last_capture_err = None;
+                        let _ = c.send_frames_held(Some(SECURE_DESKTOP_HELD));
+                        ui(ToUi::Line(SECURE_DESKTOP_NOTE.into()));
+                    }
+                } else {
+                    if frames_held {
+                        frames_held = false;
+                        let _ = c.send_frames_held(None);
+                    }
+                    if active {
+                        match c.capture_once() {
+                            Ok(_) => last_capture_err = None,
+                            Err(e) => {
+                                // One line per distinct error, not one a second.
+                                if last_capture_err.as_deref() != Some(e.as_str()) {
+                                    ui(ToUi::Line(e.clone()));
+                                    last_capture_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     drop(brain);
@@ -2457,7 +2568,7 @@ fn on_command(ui: &mut Ui, id: i32, code: u32) {
             clear_companion(ui);
             draw_ink(ui, app::Ink::Clear);
             let _ = ui.voice.send(None);
-            answer_confirm(ui, false);
+            answer_confirm(ui, false, false);
             if !ui.stopping {
                 ui.stop_requested.store(true, Ordering::Relaxed);
                 ui.stopping = true;
@@ -2524,7 +2635,6 @@ fn on_command(ui: &mut Ui, id: i32, code: u32) {
         ID_TEST_TASK if code == 0 => start_test(ui, app::TestKind::Task),
         ID_TEST_VOICE if code == 0 => start_test(ui, app::TestKind::Voice),
         ID_SAVE if code == 0 => save_from_window(ui),
-        ID_NOW | ID_CANCEL => answer_confirm(ui, id == ID_NOW),
         _ => {}
     }
 }
@@ -2542,14 +2652,15 @@ fn stop_and_expiry_invalidate_confirmation() {
     assert!(!confirmation_active(false, now));
 }
 
-fn answer_confirm(ui: &mut Ui, approved: bool) {
-    let ok = if let Some((reply, until, _)) = ui.pending.take() {
-        let ok = approved && confirmation_active(ui.stopping, until);
-        let _ = reply.send(ok);
-        ok
-    } else {
-        false
-    };
+fn answer_confirm(ui: &mut Ui, approved: bool, from_click: bool) {
+    let pending = ui.pending.take();
+    let had_prompt = pending.is_some();
+    let mut reply = None;
+    let mut ok = false;
+    if let Some((tx, until, _)) = pending {
+        ok = approved && confirmation_active(ui.stopping, until);
+        reply = Some((tx, ok));
+    }
     ui.card.apply_confirm_result(ok);
     card_changed(ui);
     CONFIRM.with(|c| *c.borrow_mut() = None);
@@ -2558,7 +2669,44 @@ fn answer_confirm(ui: &mut Ui, approved: bool) {
         let _ = KillTimer(Some(ui.main), TIMER_COUNTDOWN);
         let _ = ShowWindow(ui.confirm, SW_HIDE);
     }
+    if from_click && had_prompt {
+        // Give the foreground back to the app that had it when the pill
+        // appeared (a click on the layered pill must not leave focus on
+        // Freefall), if that window still exists.
+        let prev = CONFIRM_PREV.with(|c| c.replace(0));
+        if prev != 0 && prev != ui.main.0 as isize && prev != ui.confirm.0 as isize {
+            // SAFETY: handle checked with IsWindow; our process just received
+            // the click, so the foreground lock allows SetForegroundWindow.
+            unsafe {
+                let hwnd = HWND(prev as *mut _);
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+        // Put the pointer back where it was before the pill appeared: the
+        // click moved it onto Now/Cancel, away from the working area (a
+        // hover-routed app like Blender sends the next keys to the wrong
+        // editor otherwise, and the next pill would walk toward the corner).
+        if let Some((px, py)) = CONFIRM_POINTER.with(|c| c.take()) {
+            // SAFETY: plain cursor placement at a point that was on this desktop.
+            unsafe {
+                let _ = SetCursorPos(px, py);
+            }
+        }
+    } else {
+        // Timeout, Stop, Quit, close or rewrite: the user did not click the
+        // pill, so their pointer and foreground window stay where they are.
+        CONFIRM_PREV.with(|c| c.set(0));
+        CONFIRM_POINTER.with(|c| c.set(None));
+    }
     clear_companion(ui);
+    // Answer last: the worker wakes only once the pill is hidden, focus is
+    // restored and the pointer is back, so the next command cannot run into a
+    // still-visible pill or a stolen foreground.
+    if let Some((tx, ok)) = reply {
+        let _ = tx.send(ok);
+    }
 }
 
 fn countdown_tick(ui: &mut Ui) {
@@ -2569,7 +2717,7 @@ fn countdown_tick(ui: &mut Ui) {
         None => false,
     });
     if expired {
-        return answer_confirm(ui, false); // as on macOS: no choice, not done
+        return answer_confirm(ui, false, false); // as on macOS: no choice, not done
     }
     ui.card.tick(Instant::now());
     card_changed(ui);
@@ -2634,6 +2782,7 @@ fn show_confirm(ui: &mut Ui, summary: String, until: Instant, reply: Sender<bool
         card_changed(ui);
         return;
     }
+    let replacing = ui.pending.is_some();
     if let Some((old, _, _)) = ui.pending.take() {
         let _ = old.send(false);
     }
@@ -2641,10 +2790,22 @@ fn show_confirm(ui: &mut Ui, summary: String, until: Instant, reply: Sender<bool
     ui.pending = Some((reply, until, summary));
     // SAFETY: our own windows and timer.
     unsafe {
+        // Remember who had the foreground before the pill appears, to return
+        // focus after Now/Cancel (key commands must still reach the target app).
+        // A prompt replacing an unanswered one keeps the original restore point.
+        if !replacing {
+            let before = GetForegroundWindow();
+            if before.0 as isize != ui.confirm.0 as isize {
+                CONFIRM_PREV.with(|c| c.set(before.0 as isize));
+            }
+        }
         let _ = ShowWindow(ui.confirm, SW_SHOWNOACTIVATE);
         // Float the pill just below the pointer (above it near the screen bottom).
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
+        if !replacing {
+            CONFIRM_POINTER.with(|c| c.set(Some((p.x, p.y))));
+        }
         let area = work_area_at(p);
         let x = (p.x - CONF_W / 2).clamp(area.left + 8, (area.right - CONF_W - 8).max(area.left + 8));
         // The pill body starts PILL_Y below the window top: 40 px below the pointer,
@@ -2796,6 +2957,15 @@ fn show_point(ui: &mut Ui, at: Option<[f64; 2]>, line: String) {
 
 fn drain_worker(ui: &mut Ui) {
     while let Ok(m) = ui.from_worker.try_recv() {
+        // Development diagnostics only: compiled out of release/MSI builds
+        // (debug builds may log session text, so never ship a debug binary).
+        #[cfg(debug_assertions)]
+        if let Ok(path) = std::env::var("FREEFALL_DEBUG_LOG") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{:?}", m);
+            }
+        }
         match m {
             ToUi::Status(s) => {
                 // The README's idle word for the popover: "Waiting for you".
@@ -4300,8 +4470,11 @@ extern "system" fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         WM_DESTROY => {
             with_ui(|ui| {
                 cancel_talk(ui);
+                // Let ensure_brain/connect give up at their next check: Quit
+                // must not hang up to 30 s while the brain is starting.
+                ui.stop_requested.store(true, Ordering::Relaxed);
                 let _ = ui.worker.send(ToWorker::Quit);
-                answer_confirm(ui, false);
+                answer_confirm(ui, false, false);
             });
             // SAFETY: removes our icon, ends the loop.
             unsafe {
@@ -4446,6 +4619,10 @@ extern "system" fn confirm_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         // Client hits, not HTCAPTION: returning a caption hit would swallow
         // WM_LBUTTONDOWN into the system move loop and Cancel/Now would never fire.
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        // Clicking Now/Cancel must not take focus from the app the task is
+        // driving: a key command after a confirmed press (Return, typing)
+        // would otherwise go to Freefall instead of the target window.
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCLBUTTONDBLCLK => LRESULT(0),
         WM_NCACTIVATE => LRESULT(1),
         WM_NCPAINT => LRESULT(0),
@@ -4471,7 +4648,13 @@ extern "system" fn confirm_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 0
             };
             if id != 0 {
-                with_ui(|ui| answer_confirm(ui, id == ID_NOW));
+                // Answer on the matching mouse-up: hiding the pill mid-click
+                // used to leak a button-up and a cursor jump into the target.
+                CONFIRM_PRESS.with(|c| c.set(id));
+                // SAFETY: our own window; capture keeps the button-up.
+                unsafe {
+                    SetCapture(h);
+                }
             } else {
                 // Drag by the glass body (system move loop), then keep drawing
                 // the next countdown frames at the new spot.
@@ -4491,17 +4674,40 @@ extern "system" fn confirm_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             LRESULT(0)
         }
+        WM_LBUTTONUP => {
+            let id = CONFIRM_PRESS.with(|c| c.replace(0));
+            if id != 0 {
+                // SAFETY: our own window; release the capture taken on press.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                let wx = (lp.0 & 0xFFFF) as i16 as i32;
+                let wy = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                let x = wx - PILL_X;
+                let y = wy - PILL_Y;
+                let inside = if id == ID_NOW {
+                    (376..=442).contains(&x) && (6..=50).contains(&y)
+                } else {
+                    (294..=376).contains(&x) && (6..=50).contains(&y)
+                };
+                if inside {
+                    with_ui(|ui| answer_confirm(ui, id == ID_NOW, true));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            CONFIRM_PRESS.with(|c| c.set(0));
+            LRESULT(0)
+        }
         WM_RBUTTONUP => {
-            with_ui(|ui| answer_confirm(ui, false));
+            with_ui(|ui| answer_confirm(ui, false, false));
             LRESULT(0)
         }
-        WM_COMMAND => {
-            let id = (wp.0 & 0xFFFF) as i32;
-            with_ui(|ui| answer_confirm(ui, id == ID_NOW));
-            LRESULT(0)
-        }
+        // No WM_COMMAND approval path: a local process could post ID_NOW.
+        WM_COMMAND => LRESULT(0),
         WM_CLOSE => {
-            with_ui(|ui| answer_confirm(ui, false));
+            with_ui(|ui| answer_confirm(ui, false, false));
             LRESULT(0)
         }
         // SAFETY: default handling.
@@ -4905,7 +5111,7 @@ fn window(
     .map_err(|e| e.to_string())?;
     // Freefall's own windows never reach the model's frames. FREEFALL_UI_CAPTURE=1
     // bypasses this for UI screenshots only; never set it in normal use.
-    if std::env::var_os("FREEFALL_UI_CAPTURE").is_none() {
+    if dev_env("FREEFALL_UI_CAPTURE").is_none() {
         // SAFETY: our own window.
         unsafe {
             let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
@@ -4959,7 +5165,7 @@ fn run_inner() -> Result<(), String> {
     // FREEFALL_UI_SCALE overrides it for UI previews.
     let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
     let mut scale = dpi as f32 / 120.0;
-    if let Ok(v) = std::env::var("FREEFALL_UI_SCALE") {
+    if let Some(v) = dev_env("FREEFALL_UI_SCALE").and_then(|v| v.into_string().ok()) {
         if let Ok(x) = v.trim().parse::<f32>() {
             if (0.5..=3.0).contains(&x) {
                 scale = x;
@@ -5015,7 +5221,7 @@ fn run_inner() -> Result<(), String> {
     // The confirmation pill is a per-pixel alpha layered window (glass): painted
     // by update_confirm_window, with Cancel / Now hit-tested on mouse down.
     let confirm = window(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
         w!("FreefallConfirm"),
         "Freefall asks first",
         WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
@@ -5164,7 +5370,7 @@ fn run_inner() -> Result<(), String> {
     // One noninteractive ChatGPT readiness check on startup (no login prompt):
     // fills the Connect button label and the Now-row readiness dot.
     with_ui(|ui| start_chatgpt_probe(ui, false));
-    if std::env::var_os("FREEFALL_UI_DEMO_CONSENT").is_some() {
+    if dev_env("FREEFALL_UI_DEMO_CONSENT").is_some() {
         // UI preview only: shows the in-window consent panel with sample text.
         with_ui(|ui| {
             request_consent(
@@ -5189,14 +5395,14 @@ fn run_inner() -> Result<(), String> {
         SetTimer(Some(main), TIMER_STATE, 500, None);
         SetTimer(Some(main), TIMER_FRONT, 150, None);
     }
-    if std::env::var_os("FREEFALL_UI_DEMO_TASK").is_some() {
+    if dev_env("FREEFALL_UI_DEMO_TASK").is_some() {
         // UI preview only: the README's task card ("Search for Jev") without a session.
         with_ui(|ui| {
             ui.card = app::CardModel::demo(Instant::now());
             card_changed(ui);
         });
     }
-    if std::env::var_os("FREEFALL_UI_DEMO_CONFIRM").is_some() {
+    if dev_env("FREEFALL_UI_DEMO_CONFIRM").is_some() {
         // UI preview only: shows the confirmation pill with sample text.
         // SAFETY: plain cursor move to a visible spot for a screenshot.
         unsafe {
@@ -5207,7 +5413,7 @@ fn run_inner() -> Result<(), String> {
             show_confirm(ui, "Press Search".into(), Instant::now() + Duration::from_secs(30), tx);
         });
     }
-    if let Ok(state) = std::env::var("FREEFALL_UI_DEMO_COMPANION") {
+    if let Some(state) = dev_env("FREEFALL_UI_DEMO_COMPANION").and_then(|v| v.into_string().ok()) {
         if !state.is_empty() {
             // UI preview only: shows one companion state at a fixed spot.
             // SAFETY: plain cursor move to a visible spot for a screenshot.
@@ -5243,7 +5449,8 @@ fn run_inner() -> Result<(), String> {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         toggle_main(main);
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        // -1 from GetMessageW is an error, not a message (as_bool would spin).
+        while crate::hooks::pumped(GetMessageW(&mut msg, None, 0, 0).0) == crate::hooks::Pumped::Message {
             // Enter in the ask field sends.
             if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize && msg.hwnd == item(main, ID_ASK) {
                 with_ui(|ui| {

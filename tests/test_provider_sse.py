@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -59,3 +60,52 @@ def test_single_line_events_without_blank_separators(monkeypatch):
 def test_bad_line_does_not_hide_next_complete_object(monkeypatch):
     body = 'data: not-json\ndata: {"choices": [{"delta": {"content": "ok"}}]}\n\n'
     assert collect(monkeypatch, body) == ["ok"]
+
+
+def test_hidden_reasoning_using_the_whole_budget_is_retried_with_more_room(monkeypatch):
+    seen: list[int] = []
+    replies = [
+        'data: {"choices":[{"delta":{"reasoning_content":"thinking"},"finish_reason":null}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"completion_tokens":600}}\n\n'
+        "data: [DONE]\n\n",
+        'data: {"choices":[{"delta":{"content":"click 10 20"},"finish_reason":"stop"}]}\n\n'
+        "data: [DONE]\n\n",
+    ]
+
+    def reply(request):
+        seen.append(json.loads(request.content)["max_tokens"])
+        return httpx.Response(200, text=replies[len(seen) - 1])
+
+    async def run():
+        transport = httpx.MockTransport(reply)
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda base_url: client)
+            provider = OpenAICompatibleProvider("test", None, "https://example.invalid")
+            return [s async for s in provider.stream([Message("user", "hello")], max_tokens=600)]
+
+    assert asyncio.run(run()) == ["click 10 20"]
+    assert seen == [600, 4096]
+
+
+def test_text_before_the_token_limit_is_never_retried(monkeypatch):
+    seen: list[int] = []
+
+    def reply(request):
+        seen.append(json.loads(request.content)["max_tokens"])
+        return httpx.Response(
+            200,
+            text=(
+                'data: {"choices":[{"delta":{"content":"click 10 20"},"finish_reason":"length"}]}\n\n'
+                "data: [DONE]\n\n"
+            ),
+        )
+
+    async def run():
+        transport = httpx.MockTransport(reply)
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda base_url: client)
+            provider = OpenAICompatibleProvider("test", None, "https://example.invalid")
+            return [s async for s in provider.stream([Message("user", "hello")], max_tokens=600)]
+
+    assert asyncio.run(run()) == ["click 10 20"]
+    assert seen == [600]

@@ -50,7 +50,8 @@ def test_background_refusal_on_windows_does_not_suggest_open(monkeypatch):
     asyncio.run(brain.run("switch to Notepad"))
     ctx2 = provider.calls[1]["messages"][1].content
     refusal = next(line for line in ctx2.splitlines() if "refused: in Background mode" in line)
-    assert "open" not in refusal.split("refused:")[1]
+    # Windows app clients offer open "Name" too (the prompt says so).
+    assert 'open "App Name"' in refusal.split("refused:")[1]
 
 
 def test_background_refuses_spotlight_and_skips_the_rest_of_the_turn(monkeypatch):

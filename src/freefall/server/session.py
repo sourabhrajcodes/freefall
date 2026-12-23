@@ -734,25 +734,31 @@ class Session:
                 # title may be model text, so it never becomes a user task.
                 await self.start(d["text"], user=not replay)
             case "client.state":
-                held = d.get("held", [])
-                if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
-                    raise ValueError("invalid held keys")
-                # A report without ax_focus means nothing is focused (or the
-                # client cannot tell): never keep an older focus.
-                # Checked first: a malformed hold rejects the whole report,
-                # never half of it.
-                self.note_frames_held(d.get("frames_held"))
-                self.state.pop("ax_focus", None)
-                # The same for the front app's bundle id: a report without
-                # it (another app in front in Private mode) is unknown.
-                self.state.pop("frontmost_bundle", None)
-                self.state.update(d)
-                self.state_t = time.monotonic()
-                if "drive_consent" in d:
-                    self.consent = self.drive_consent(d["drive_consent"])
-                    if not self.consent and self.mode == "drive":
-                        await self.stop()
-                        self.mode = "dry-run"
+                # A frames_held-only report (the Rust client's hold signal)
+                # says nothing about focus, the front app, held keys or the
+                # pointer: applying snapshot rules to it would wipe focus.
+                if set(d) == {"frames_held"}:
+                    self.note_frames_held(d.get("frames_held"))
+                else:
+                    held = d.get("held", [])
+                    if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
+                        raise ValueError("invalid held keys")
+                    # A report without ax_focus means nothing is focused (or the
+                    # client cannot tell): never keep an older focus.
+                    # Checked first: a malformed hold rejects the whole report,
+                    # never half of it.
+                    self.note_frames_held(d.get("frames_held"))
+                    self.state.pop("ax_focus", None)
+                    # The same for the front app's bundle id: a report without
+                    # it (another app in front in Private mode) is unknown.
+                    self.state.pop("frontmost_bundle", None)
+                    self.state.update(d)
+                    self.state_t = time.monotonic()
+                    if "drive_consent" in d:
+                        self.consent = self.drive_consent(d["drive_consent"])
+                        if not self.consent and self.mode == "drive":
+                            await self.stop()
+                            self.mode = "dry-run"
             case "computer.command.results":
                 for r in d["results"]:
                     if r["cmd_id"] == getattr(self, "cmd_id", None):
@@ -893,12 +899,21 @@ class Session:
                 decision = get_decider(decider or cfg.decider, cfg)
             except Exception:
                 decision = None  # no key yet: the gate's offline checker answers
+        # Optional separate completion checker (e.g. a vision model that
+        # verifies `done`, while the offline risk check runs on every line).
+        verifier = decision
+        if cfg.verify_decider:
+            try:
+                verifier = get_decider(cfg.verify_decider, cfg)
+            except Exception:
+                verifier = decision
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=decision,
+            verify_decider=verifier,
             ring=self.ring,
             executor=sink,
             clock=self.clock,
@@ -1654,10 +1669,13 @@ class Session:
                     await self.label("Thinking")
                 try:
                     await self.fresh()
-                    answers = await get_decider(self.cfg.decider, self.cfg).decide(
-                        [Question(**q) for q in args["questions"]],
-                        images=self.ring.latest(),
-                    )
+                    # A decider call must not hold the control request open
+                    # forever (the remote stream has only a per-read timeout).
+                    async with asyncio.timeout(15.0):
+                        answers = await get_decider(self.cfg.decider, self.cfg).decide(
+                            [Question(**q) for q in args["questions"]],
+                            images=self.ring.latest(),
+                        )
                 finally:
                     if thinking and self.status == "Thinking":
                         await self.label(before)

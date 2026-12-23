@@ -177,6 +177,7 @@ def test_provider_conventions():
     assert coordinate_space(get_provider("openrouter:anthropic/claude-haiku-5-5", cfg)) == PIXELS
     assert coordinate_space(get_provider("ollama:qwen2.5vl", cfg)) == PIXELS
     assert coordinate_space(get_provider("deepseek:deepseek-flash", cfg)) == NORM1000
+    assert coordinate_space(get_provider("openrouter:deepseek/deepseek-v4.1-flash", cfg)) == NORM1000
     assert coordinate_space(get_provider("gemini-computer-use:gemini-3-computer-use", cfg)) == PIXELS
     assert coordinate_space(FakeProvider()) == PIXELS
     # Config override wins; "auto" defers to the provider.
@@ -196,12 +197,21 @@ def test_provider_conventions():
         ("ollama:qwen2.5vl:7b", PIXELS),
         ("ollama:qwen3:4b", PIXELS),
         ("vllm:Qwen3-VL/custom-pixel-model", PIXELS),
+        ("openrouter:deepseek/deepseek-v4.1-flash", NORM1000),
+        ("openrouter:deepseek/deepseek-chat", NORM1000),
     ],
 )
 def test_qwen_coordinate_space_follows_the_model(spec, space):
     provider = get_provider(spec, Config())
     assert coordinate_space(provider, "auto") == space
     assert coordinate_space(provider, "pixels") == PIXELS
+
+
+def test_openai_compatible_deepseek_uses_the_grid():
+    from freefall.providers.openai_compatible import OpenAICompatibleProvider
+
+    provider = OpenAICompatibleProvider("deepseek-v4.1-flash", None, "https://example.invalid/v1")
+    assert coordinate_space(provider, "auto") == NORM1000
 
 
 def test_prompt_names_the_grid_only_for_grid_models():

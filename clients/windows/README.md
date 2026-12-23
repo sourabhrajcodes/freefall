@@ -127,7 +127,42 @@ menu-bar popover:
   local speech (`parakeet:v3`) or `Auto` with `deepseek-v4.1-flash` in
   Speech. The Now row then reads `OpenCode Go · deepseek-v4.1-flash`. A plain
   `deepseek:…` model talks to api.deepseek.com, which rejects an OpenCode
-  key; the app adds a key hint on 401/authentication errors.
+  key; the app adds a key hint on 401/authentication errors. DeepSeek models
+  are prompted on the 0–1000 coordinate grid (they miss vertically with pixel
+  coordinates), and if hidden reasoning uses up `max_tokens` before any
+  command is written, the adapter retries with a larger budget (up to two
+  retries). Setting `reasoning_effort = "none"` in the user config turns the
+  hidden reasoning off: turns answer in about a second instead of reasoning
+  for 20–70 s, with the same click accuracy on the grid; `"low"` also works
+  and `max_tokens = 1200` leaves room for it. For real done checks on the same
+  key, keep the fast offline risk check and set
+  `decider = "local"` together with
+  `verify_decider = "structured:openai-compatible:deepseek-v4.1-flash"` in
+  the user config: the verifier looks at the screenshot and rejects a `done`
+  claim the screen does not show (the offline `local` fallback has no eyes,
+  so a live task that says `done` without a real verifier ends as “Task ended
+  without verification” instead of Done). Using `decider = "structured:..."`
+  for every line also works, but doubles the API calls and can hit OpenCode
+  Go's rate limit (HTTP 429) in a long task.
+- **Keyboard input (scan codes).** Drive keystrokes and typed text go out as
+  hardware scan codes through the active keyboard layout (Shift is held for
+  characters that need it; Unicode is used only for characters the layout
+  cannot type, such as emoji or another script). Apps that read hardware keys
+  work like they do with a real keyboard: Blender's `shift+f4` opens its
+  Python Console, `ctrl+s` saves, and `type` fills the Console. Virtual-key
+  input arrived there as plain `F4`, and Unicode-only typing was ignored.
+  After a confirmation pill is answered the pointer returns to where it was
+  before the pill appeared, so hover-routed apps still receive the next keys
+  in the same editor.
+- **Permission prompts (UAC) and folders.** While Windows owns the input
+  desktop (a UAC prompt, sign-in or lock screen), screen capture and
+  synthetic input cannot reach it by design. The app reports held frames, the
+  card says Windows is asking for permission, and the task waits (up to
+  120 s) instead of clicking a stale screenshot; answer the prompt and it
+  continues on a fresh screen. `open "Downloads"` (and Documents, Desktop,
+  Pictures, Music, Videos) resolves the real shell folder, including OneDrive
+  redirection, and a running app named in `open "Name"` is brought forward
+  instead of launched a second time.
 - **The brain.** When nothing answers on `127.0.0.1:8765`, the app starts the
   installed brain (`brain\python\python.exe -I -B -m freefall.cli serve`, next
   to `bin\`), or, from a source checkout, `FREEFALL_PYTHON` if set, else the
@@ -210,8 +245,11 @@ explicitly into `clients\target\aarch64-pc-windows-msvc\release`.
 `Start-Freefall.cmd` checks `FREEFALL_APP`, then both of those folders.
 New Windows source files: `clients/windows/src/win/aa.rs` (GDI+ flat FFI,
 antialiased primitives and per-pixel-alpha `Surface` for the glass pill and
-companion), `clients/core/src/windows_launch.rs` (`open` via
-`ShellExecuteW`, then a cached Start-menu `Get-StartApps` lookup feeding
+companion), `clients/core/src/windows_launch.rs` (`open` via `ShellExecuteW`;
+a running app is focused instead of relaunched, paths/URLs/files skip that
+lookup; shell folders like `Downloads` resolve through the Known Folder API;
+otherwise a cached Start-menu `.lnk`/`.url` scan (exact name, then whole-word:
+`Blender` → `Blender 5.3`) and then a `Get-StartApps` lookup feeding
 `IApplicationActivationManager` for Store apps) and
 `src/freefall/windows_chatgpt.py` (the Connect ChatGPT readiness probe; `--login`
 for explicit sign-in, `--no-speech` when local speech is selected),
@@ -233,7 +271,7 @@ previews built by CI (this fork has no releases yet): `msi` builds x64 on
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
 | Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
-| Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
+| Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; keys and layout-typable text go as hardware scan codes (Shift held for shifted characters, VK→scan resolved in the foreground window's layout; Caps Lock, dead keys and Ctrl/Alt/AltGr characters fall back to Unicode typing) | `keys.rs` (`drive`, `pace_typing`, `send_key_fields`, `modifier_guard`, `require_on_target`), `win/input.rs` (`layout_fn`) |
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
 

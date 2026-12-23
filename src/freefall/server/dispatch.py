@@ -12,7 +12,16 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
-from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import (
+    COORD_VERBS,
+    ELEMENT_REF_VERBS,
+    GUIDE_VERBS,
+    MUTATING,
+    Command,
+    describe_command,
+    parse_line,
+    shown_command,
+)
 from ..elements import _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
@@ -175,7 +184,8 @@ class WireGate(SafetyGate):
             if verdict.reason.startswith("target is ")
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
-        what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
+        shown = shown_command(cmd)
+        what = f"{shown} ({target})" if target else describe_command(cmd)
         approved = await s.request(
             key,
             "confirm.request",
@@ -537,6 +547,16 @@ class SessionBrain(Brain):
             # the model gets the feedback line, nothing was acted on, the run
             # goes on. Interrupting here dropped the turn's `done` (public #938).
             return
+        if isinstance(error, str) and error.startswith("held:"):
+            # The app is holding screen frames (a focused password field, a
+            # UAC or sign-in secure desktop): nothing was sent and this is not
+            # a refusal. End this turn; the next one waits for a fresh frame
+            # when the hold clears (up to frames_held_max_s).
+            self._done_summary = None
+            self._refused_turn = True
+            self.interrupt("frames held")
+            self.feedback.append(f"{cmd.raw} did not run: {error}. Wait for the new screenshot, then plan again.")
+            return
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None
             # A previous click may have succeeded. Its screen cannot verify the refused step.
@@ -545,6 +565,16 @@ class SessionBrain(Brain):
             if error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
+            elif error == "no_frame_mapping" and self._recoveries < MAX_RECOVERIES:
+                # The screenshot the planner worked from is no longer in the
+                # client's frame history (a slow model turn while the screen
+                # changed). Nothing ran and this is not a safety refusal: tell
+                # the planner to plan again from the new screenshot.
+                self._recoveries += 1
+                self.feedback.append(
+                    f"{cmd.raw} did not run (no_frame_mapping): the screenshot it was planned from is no longer "
+                    "available. Look at the new screenshot and plan it again."
+                )
             elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.

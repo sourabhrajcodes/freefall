@@ -167,6 +167,81 @@ def test_refusals_in_a_row_are_capped(monkeypatch):
     assert len(seen) == MAX_RECOVERIES + 1
 
 
+def test_a_lost_frame_mapping_gets_a_fresh_look_even_in_drive(monkeypatch):
+    # A slow model turn while the screen changes can send the planned frame
+    # past the client's history. Nothing ran, so the task goes on: the
+    # planner is told to look at the new screenshot and plan again.
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [["double 80 50"], ["click 50 40"], ['done "installed"']], seen)
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="install Blender")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == "double 80 50"
+            await refuse(ws, first, "no_frame_mapping")
+            second = (await until(ws, "computer.commands"))["cmds"][0]
+            assert second["line"] == "click 50 40"
+            await ack(ws, second)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "installed"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+            assert not s.stopped
+
+    asyncio.run(run())
+    feedback = seen[1][1]
+    assert "double 80 50 did not run (no_frame_mapping)" in feedback
+    assert "no longer available" in feedback and "plan it again" in feedback
+
+
+def test_a_held_screen_pauses_a_drive_task_instead_of_stopping_it(monkeypatch):
+    # A UAC prompt or a password field holds frames mid-turn: the line that
+    # could not be sent is feedback, the task waits while frames are held,
+    # and after a fresh frame it plans again. In Drive mode this used to
+    # trigger the kill switch ("command failed or denied").
+    from test_frames_held import HELD, state
+    from test_server import frame
+
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [["click 10 10", "click 20 20"], ['done "clicked"']], seen)
+
+    async def run():
+        async with client("drive", platform="windows", drive_consent=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="click both buttons")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == "click 10 10"
+            await state(ws, frames_held=HELD)
+            await ack(ws, first)
+
+            # The second line of the turn is not sent while frames are held:
+            # wait until the held line has been turned into planner feedback
+            # instead of assuming a fixed settle time on a loaded machine.
+            async with asyncio.timeout(2):
+                while not any("did not run: held:" in line for line in s.planning.feedback):
+                    assert not s.job.done(), "the task must wait while frames are held"
+                    await asyncio.sleep(0.01)
+            assert not s.job.done() and s.frames_held is not None
+            # Clear the hold and send a fresh frame: the task resumes.
+            await state(ws)
+            await ws.send(frame(seq=19))
+            await send(ws, "media.frame.meta", seq=19, display=7)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "clicked"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+    assert len(seen) == 2
+    feedback = seen[1][1]
+    assert "click 20 20 did not run: held:" in feedback
+    assert "Wait for the new screenshot, then plan again." in feedback
+
+
 @pytest.mark.parametrize(
     "mode, error",
     [
@@ -210,9 +285,19 @@ def test_recoverable_table_and_prompts():
     assert "cmd+space opens Spotlight" in system_prompt(platform="macos")
     app = system_prompt(platform="macos", app_client=True)
     assert "Spotlight (cmd+space)" in app and "cmd+tab switches apps" not in app
-    for platform in ("windows", "linux"):
-        assert system_prompt(platform=platform, app_client=True) == system_prompt(platform=platform)
-    assert system_prompt(platform="macos", app_client=True, guide=True) == system_prompt(platform="macos", guide=True)
+    # The Windows app has open "Name" too: steer it away from Start/search.
+    win_terminal = system_prompt(platform="windows")
+    win_app = system_prompt(platform="windows", app_client=True)
+    assert "Press win to open Start" in win_terminal and "Press win to open Start" not in win_app
+    assert 'open "Brave"' in win_app and 'open "https://example.com"' in win_app
+    assert "Never use Start, Start search, taskbar icons" in win_app
+    assert "copy X Y W H" not in win_app
+    # Linux has no open command yet: its prompt is unchanged.
+    assert system_prompt(platform="linux", app_client=True) == system_prompt(platform="linux")
+    for platform in ("macos", "windows"):
+        assert system_prompt(platform=platform, app_client=True, guide=True) == system_prompt(
+            platform=platform, guide=True
+        )
 
 
 async def run_tasks(ws, s, texts, via="user"):

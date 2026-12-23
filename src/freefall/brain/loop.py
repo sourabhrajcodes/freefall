@@ -162,7 +162,7 @@ def sends_keys(cmd: Command) -> bool:
 @dataclass
 class BrainConfig:
     max_turns: int = 6
-    max_seconds: float = 120.0
+    max_seconds: float = 300.0
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
@@ -206,7 +206,9 @@ class BrainConfig:
     # The longest a run waits while the client holds screen frames (it
     # cannot hide a password field, or Accessibility is off) before it stops
     # and names the cause.
-    frames_held_max_s: float = 30.0
+    # The person answers a UAC prompt or types a password on the held screen;
+    # 30 s cut those off while they were still reading it.
+    frames_held_max_s: float = 120.0
     # Drive in Private mode (one shared app): keys go to that app's pid, so
     # system shortcuts and screenshot chords would do nothing or, posted to
     # the system, reach another app or copy the whole screen. Refused here
@@ -372,6 +374,7 @@ class Brain:
         *,
         provider: Provider,
         decider: Decider | None,
+        verify_decider: Decider | None = None,
         ring: FrameSource,
         executor: CommandSink,
         gate: SafetyGate,
@@ -440,6 +443,8 @@ class Brain:
         self._releasing = False  # letting go of a held mouse button as a run ends: the stop checks let it through
         self._moving_back = False  # the let-go move back is out and has not finished
         self.decider = decider
+        # The checker for done claims: None = same decider as the safety gate.
+        self.verify_decider = verify_decider
         self.ring = ring
         self.space = coordinate_space(provider, (config or BrainConfig()).coordinate_space)
         self.executor = executor
@@ -463,6 +468,7 @@ class Brain:
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
+        self._last_interrupt_reason: str | None = None
         # A terminal confirmation is open, and when the last one opened and
         # closed (time.monotonic): see ANSWER_KEY and _answers_prompt.
         self._answering = False
@@ -553,6 +559,7 @@ class Brain:
                 self._target_pending = False
                 self._refocus_target = None
                 self._log("refocus", line="", result="pending_cleared", reason=reason)
+        self._last_interrupt_reason = reason
         self.interrupted.set()
         self._log("interrupt", reason=reason)
 
@@ -574,15 +581,16 @@ class Brain:
             return None
         return Mapping.for_frame(frame).to_shot(gx, gy)
 
-    async def _decide(self, questions, *, text: str, images=()) -> list | None:
-        if self.decider is None:
+    async def _decide(self, questions, *, text: str, images=(), decider=None) -> list | None:
+        checker = decider or self.decider
+        if checker is None:
             return None
         t0 = time.perf_counter()
         try:
             # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
             # cancel that lands as the answer arrives (tests/test_no_wait_for.py).
             async with asyncio.timeout(8.0):
-                answers = await self.decider.decide(questions, text=text, images=list(images))
+                answers = await checker.decide(questions, text=text, images=list(images))
         except Exception as exc:
             self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
             self._log("decision_error", questions=[q.name for q in questions], error=str(exc)[:300])
@@ -590,7 +598,7 @@ class Brain:
         ms = (time.perf_counter() - t0) * 1000
         self._log(
             "decision",
-            backend=getattr(self.decider, "name", ""),
+            backend=getattr(checker, "name", ""),
             ms=round(ms, 1),
             answers=[{k: v for k, v in a.__dict__.items() if v is not None} for a in answers],
         )
@@ -685,7 +693,7 @@ class Brain:
                     self._finish_timing(timing)
                     return
                 self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
-                can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos"
+                can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) in ("macos", "windows")
                 how = (
                     'To launch or switch to an app write open "App Name".'
                     if can_open
@@ -1345,6 +1353,9 @@ class Brain:
         mouse = cmd.verb in ("hold", "release") and cmd.args.get("key") == "mouse"
         hold_at = self._hold_points.pop(id(cmd), None) if mouse and cmd.verb == "hold" else None
         held = set(self.gate.held)  # restored if a stop skips this line after finalize
+        typed_before = (
+            (self.gate.typed_line, self.gate.typed_overflow) if hasattr(self.gate, "typed_line") else None
+        )
         if mouse and cmd.verb == "hold" and hold_at is None:
             # With no known point, a refused release could not move back to
             # where the button went down: refuse the hold instead.
@@ -1438,7 +1449,25 @@ class Brain:
             self._held_at = hold_at if cmd.verb == "hold" else None
         elif cmd.verb == "release" and cmd.args.get("key") == "all" and res.error is None:
             self._held_at = None
-        if cmd.verb in MUTATING:
+        # A hold or lost frame mapping refused the line before the client got
+        # it: undo finalize's gate side effects and do not count it as an
+        # action that ran. Ordinary client refusals keep counting for the
+        # repeat guard (a line refused twice and retried a third time stops).
+        not_sent = (
+            res.posted_t is None
+            and isinstance(res.error, str)
+            and (res.error.startswith("held:") or res.error == "no_frame_mapping")
+        )
+        if not_sent:
+            if held != self.gate.held:
+                self.gate.held.clear()
+                self.gate.held.update(held)
+            if typed_before is not None:
+                self.gate.typed_line, self.gate.typed_overflow = typed_before
+            if cmd.verb in MUTATING and self._turn_actions and self._turn_actions[-1] == cmd.as_written:
+                self._turn_actions.pop()
+            timing.extra["not_sent"] = True
+        if cmd.verb in MUTATING and not not_sent:
             # The settle wait is for the last line sent, failed or not; the
             # no-change check is for the last line that succeeded (#263): its
             # post time, seq and change count always describe that one line.
@@ -1777,9 +1806,9 @@ class Brain:
                 await self._dispatch(cmd, timing, frame, assessment, plan)
                 if self.killswitch.stopped or timing.extra.get("skipped"):
                     continue  # the lines left in the queue are skipped as interrupted
-                if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
+                if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny" and not timing.extra.get("not_sent"):
                     self._turn_mutated = True
-                if not self.cfg.dry_run and cmd.verb in MUTATING:
+                if not self.cfg.dry_run and cmd.verb in MUTATING and not timing.extra.get("not_sent"):
                     w = asyncio.create_task(self._watch_app_response(timing))
                     watchers.append(w)
                     self._watchers.append(w)
@@ -2184,7 +2213,10 @@ class Brain:
             text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
             + await self._app_state(frame),
             images=[frame],
+            decider=self.verify_decider,
         )
+        if self._frames_held_now():
+            return None  # a hold began during the check: that frame is stale
         if not answers or answers[0].probability is None:
             return None
         self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
@@ -2209,7 +2241,11 @@ class Brain:
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
             images=[frame],
+            decider=self.verify_decider,
         )
+        if self._frames_held_now():
+            self._verify_held = "the app began holding screen frames while the result was checked"
+            return None
         if not answers or answers[0].probability is None:
             return None
         p = answers[0].probability
@@ -2276,7 +2312,12 @@ class Brain:
                 while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                reason = self._last_interrupt_reason or "user input"
+                self._last_interrupt_reason = None
+                if reason.startswith("user"):
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if self.killswitch.stopped:
+                    continue  # Esc twice / capture loss during the wait
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
@@ -2288,7 +2329,7 @@ class Brain:
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and self.cfg.early_done_threshold is not None
-                and self.decider is not None
+                and (self.verify_decider or self.decider) is not None
                 and not self.cfg.dry_run
             ):
                 # Overlap: the planner starts on the same frame while step_done
@@ -2411,7 +2452,10 @@ class Brain:
                     if not self.cfg.dry_run and turn < self.cfg.max_turns:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
-                            f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."
+                            f"Verifier thinks the task is not done yet (p={p:.2f}): the latest screenshot does not "
+                            "show the claimed result is finished. Look for a visible error, an unsaved marker or a "
+                            "missing file and fix it; do not write done again until the screen shows the result, "
+                            "or use say to report what failed."
                         )
                         self._done_summary = None
                         continue

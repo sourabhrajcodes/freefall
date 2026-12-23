@@ -621,7 +621,15 @@ async def _run_all(args) -> dict:
     rng = random.Random(args.seed)
     stt_holder: dict = {}
     session_mod.make_stt = lambda spec, cfg: stt_holder["stt"]  # the stand-in, for this process only
-    overrides = {"provider": "fake:scripted", "decider": "fake", "runs_dir": str(runs_dir), "stt": "fake:"}
+    # The bench is offline: clear any completion verifier from the user's
+    # config, or its step_done check would call a hosted model here.
+    overrides = {
+        "provider": "fake:scripted",
+        "decider": "fake",
+        "verify_decider": "",
+        "runs_dir": str(runs_dir),
+        "stt": "fake:",
+    }
     codex_settings = None
     if args.planner == "codex-stub":
         exe, codex_settings = make_codex_stub(scratch / "codex-stub")

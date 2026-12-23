@@ -185,11 +185,27 @@ def element_text(cmd: "Command") -> str:
     return element_describe(el) if el else ""
 
 
+def shown_command(cmd: "Command") -> str:
+    """The line as it is safe to show in the app, confirmation pill and logs:
+    typed text is never echoed (it may be a password, one-time code or card
+    number), only how many characters it has."""
+    if cmd.verb in ("type", "el_type"):
+        text = cmd.args.get("text")
+        if isinstance(text, str):
+            n = len(text)
+            unit = "character" if n == 1 else "characters"
+            if cmd.verb == "type":
+                return f'type "{n} {unit}"'
+            return f'type #{cmd.args.get("el")} "{n} {unit}"'
+    return cmd.raw
+
+
 def describe_command(cmd: "Command") -> str:
     """The line plus what an element id stands for, for the confirmation pill
     and logs: `press #12 (button "Send")`."""
     what = element_text(cmd)
-    return f"{cmd.raw} ({what})" if what else cmd.raw
+    shown = shown_command(cmd)
+    return f"{shown} ({what})" if what else shown
 
 
 @dataclass
@@ -712,4 +728,12 @@ def model_space(model: str) -> str:
     name = model.rsplit("/", 1)[-1]
     if re.match(r"qwen3-vl(?:$|[:-])", name):
         return NORM1000
-    return NORM1000 if "gemini" in model else PIXELS
+    if "gemini" in model:
+        return NORM1000
+    # DeepSeek's vision models (deepseek-flash and newer) point accurately on
+    # the 0-1000 grid; asked for pixels they miss vertically. The native
+    # deepseek: adapter sets this too, and any adapter that serves a deepseek
+    # model (OpenCode Go, OpenRouter, ...) needs the same convention.
+    if "deepseek" in name:
+        return NORM1000
+    return PIXELS

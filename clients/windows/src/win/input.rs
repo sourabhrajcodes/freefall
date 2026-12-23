@@ -16,7 +16,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
-    KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
+    KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyExW, MapVirtualKeyW, SendInput,
+    ToUnicodeEx, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
@@ -143,7 +144,7 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
     Ok("pid-events")
 }
 
-fn input(r: &Record) -> Option<INPUT> {
+fn input(r: &Record, layout: HKL) -> Option<INPUT> {
     Some(match *r {
         Record::Mouse { dx, dy, data, flags } => INPUT {
             r#type: INPUT_MOUSE,
@@ -158,25 +159,39 @@ fn input(r: &Record) -> Option<INPUT> {
                 },
             },
         },
-        Record::Key { vk, scan, flags } => INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    wScan: scan,
-                    dwFlags: KEYBD_EVENT_FLAGS(flags),
-                    time: 0,
-                    dwExtraInfo: EXTRA_INFO,
+        Record::Key { vk, scan, flags } => {
+            // Scan-code events for keys: Blender's GHOST and other apps that
+            // read hardware scan codes ignored a virtual-key-only Shift.
+            // Resolve VK to scan code in the foreground window's layout (the
+            // one the characters were resolved in), not the worker thread's.
+            let (wvk, wscan, wflags) = keys::send_key_fields(vk, scan, flags, &|v| unsafe {
+                MapVirtualKeyExW(v as u32, MAPVK_VK_TO_VSC, Some(layout)) as u16
+            });
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(wvk),
+                        wScan: wscan,
+                        dwFlags: KEYBD_EVENT_FLAGS(wflags),
+                        time: 0,
+                        dwExtraInfo: EXTRA_INFO,
+                    },
                 },
-            },
-        },
+            }
+        }
         Record::Sleep { .. } => return None,
     })
 }
 
 /// One SendInput call; returns how many records Windows accepted.
 fn send(records: &[Record]) -> usize {
-    let inputs: Vec<INPUT> = records.iter().filter_map(input).collect();
+    // SAFETY: plain queries of the foreground window's keyboard layout.
+    let layout = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        GetKeyboardLayout(thread)
+    };
+    let inputs: Vec<INPUT> = records.iter().filter_map(|r| input(r, layout)).collect();
     if inputs.is_empty() {
         return records.len();
     }
@@ -202,8 +217,37 @@ fn screen_and_layout() -> (keys::VirtualScreen, HKL) {
 fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
     move |c| {
         let mut units = [0u16; 2];
-        // SAFETY: VkKeyScanExW is a pure lookup in the layout.
-        (c.encode_utf16(&mut units).len() == 1).then(|| unsafe { VkKeyScanExW(units[0], layout) })
+        if c.encode_utf16(&mut units).len() != 1 {
+            return None;
+        }
+        // SAFETY: VkKeyScanExW, MapVirtualKeyExW and ToUnicodeEx are layout
+        // lookups; the 256-byte state is what ToUnicodeEx expects.
+        let scan = unsafe { VkKeyScanExW(units[0], layout) };
+        if scan == -1 {
+            return Some(scan);
+        }
+        let vk = (scan as u16 & 0xFF) as u32;
+        let mods = ((scan as u16) >> 8) & 0xFF;
+        if mods & 0x06 != 0 {
+            return Some(scan); // Ctrl/Alt (AltGr): typing falls back to Unicode
+        }
+        let sc = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, Some(layout)) };
+        let mut state = [0u8; 256];
+        if mods & 1 != 0 {
+            state[0x10] = 0x80; // VK_SHIFT down in the layout state
+        }
+        // Caps Lock is a toggle the physical keys obey: a lowercase letter
+        // would come out uppercase while it is on, so treat the char as not
+        // typeable by scan codes and let Unicode typing keep its case.
+        if unsafe { GetAsyncKeyState(0x14) } < 0 {
+            state[0x14] = 0x01; // VK_CAPITAL
+        }
+        let mut buf = [0u16; 4];
+        let n = unsafe { ToUnicodeEx(vk, sc, &state, &mut buf, 0x4, Some(layout)) };
+        // Only characters the layout really types as that key (not dead keys,
+        // not another character, same case under Caps Lock): anything else
+        // stays Unicode typing.
+        (n == 1 && buf[0] == units[0]).then_some(scan)
     }
 }
 

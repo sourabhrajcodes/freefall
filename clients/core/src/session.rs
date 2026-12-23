@@ -78,12 +78,19 @@ pub struct StepEvent {
 /// duration in milliseconds.
 pub type StepObserver = Box<dyn FnMut(StepEvent)>;
 
-const KEEP_FRAMES: usize = 16;
+// Mappings are tiny (a region and a size), so keep a long history: a slow
+// model turn (20+ s) while the screen animates at 4 fps sends 80+ frames, and
+// the commands it then writes name the frame it planned from. A deque of 16
+// forgot that frame in about 4 seconds and every click failed with
+// `no_frame_mapping`. 4096 frames is ~17 minutes at the full 4 fps.
+const KEEP_FRAMES: usize = 4096;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
 const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Check that the target window is still open and the intended field is selected.";
+/// A listener that cannot prove it is the brain the app started gets nothing.
+pub const UNVERIFIED_BRAIN: &str = "Another program is answering on the brain's port and could not prove it is the brain Freefall started. Nothing was sent to it.";
 
 struct InputRefusal {
     cmd_id: String,
@@ -133,6 +140,11 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    /// The brain proof this session must see before it talks: only set when
+    /// the app started the brain and handed it the owner token.
+    expected_brain_proof: Option<String>,
+    /// `session.created` arrived (and proved the owner token when one was expected).
+    brain_verified: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -173,6 +185,8 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            expected_brain_proof: None,
+            brain_verified: false,
             monitor: None,
             asker: None,
             observer: None,
@@ -195,10 +209,23 @@ impl<T: Transport> Client<T> {
         self.stopped
     }
 
-    fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
+    /// Before the brain proves the owner token (when one is expected) it gets
+    /// nothing but `session.create`: no frame, no state, no reply.
+    fn may_talk(&self) -> bool {
+        self.brain_verified || self.expected_brain_proof.is_none()
+    }
+
+    fn send_raw(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
         self.t.send_text(text)
+    }
+
+    fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
+        if !self.may_talk() {
+            return Err("session not verified".into());
+        }
+        self.send_raw(kind, data)
     }
 
     fn binding(&self) -> Option<TargetBinding> {
@@ -207,6 +234,29 @@ impl<T: Transport> Client<T> {
 
     /// Send `session.create` and wait for `session.created`.
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
+        self.start_with_owner(timeout, None)
+    }
+
+    /// Prove ownership only for an app-launched server. Verify its reply
+    /// before the caller can begin transmitting user input or frames.
+    pub fn start_with_owner(
+        &mut self,
+        timeout: Duration,
+        token: Option<&crate::owner::OwnerToken>,
+    ) -> Result<SessionCreated, String> {
+        use crate::owner::{APP_ROLE, BRAIN_ROLE, new_nonce, owner_proof};
+        let nonce = token.map(|_| new_nonce()).transpose()?;
+        let sign = |role| {
+            token
+                .zip(nonce.as_deref())
+                .map(|(t, n)| owner_proof(t.as_str(), role, n))
+        };
+        let expected = sign(BRAIN_ROLE);
+        // Until session.created carries the matching brain proof, nothing this
+        // client sends (but session.create) leaves and nothing it receives runs.
+        self.expected_brain_proof = expected;
+        self.brain_verified = false;
+        self.session = None;
         let mut modes = vec![Mode::DryRun];
         if self.cfg.mode != Mode::DryRun {
             modes.push(self.cfg.mode);
@@ -241,15 +291,32 @@ impl<T: Transport> Client<T> {
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             platform: self.cfg.platform.clone(),
+            capture: None,
+            confirmations: None,
+            app_notes: None,
+            owner_proof: sign(APP_ROLE),
+            owner_nonce: nonce,
         };
-        self.send(ev::SESSION_CREATE, &create)?;
+        self.send_raw(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if let Some(BrainEvent::SessionCreated(c)) = self.pump(deadline - Instant::now())? {
-                return Ok(c);
+            match self.pump(deadline - Instant::now()) {
+                Ok(Some(BrainEvent::SessionCreated(c))) => return Ok(c),
+                Ok(_) => {}
+                Err(e) if token.is_some() && !self.brain_verified && e == "brain closed the session" => {
+                    return Err(
+                        "The brain closed the connection before it proved it is the one Freefall started, so nothing was sent to it."
+                            .into(),
+                    );
+                }
+                Err(e) => return Err(e),
             }
         }
-        Err("no session.created from the brain".into())
+        Err(if token.is_some() {
+            "The brain did not answer in time, so nothing was sent to it.".into()
+        } else {
+            "no session.created from the brain".into()
+        })
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
@@ -267,6 +334,9 @@ impl<T: Transport> Client<T> {
     pub fn capture_once(&mut self) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
+        }
+        if !self.may_talk() {
+            return Err("session not verified".into());
         }
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
@@ -376,13 +446,34 @@ impl<T: Transport> Client<T> {
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
+        // Before the brain is verified only session.created counts: no
+        // command, AX query or confirmation from it runs.
+        if !self.may_talk() && !matches!(event, BrainEvent::SessionCreated(_)) {
+            return Ok(None);
+        }
         self.handle(&event)?;
         Ok(Some(event))
     }
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
-            BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
+            BrainEvent::SessionCreated(c) => {
+                if self.brain_verified {
+                    return Ok(()); // one per session
+                }
+                if let Some(expected) = &self.expected_brain_proof {
+                    let proved = c
+                        .owner_proof
+                        .as_deref()
+                        .is_some_and(|actual| crate::owner::proofs_match(expected, actual));
+                    if !proved {
+                        self.stopped = true;
+                        return Err(UNVERIFIED_BRAIN.into());
+                    }
+                }
+                self.brain_verified = true;
+                self.session = Some(c.session.clone());
+            }
             BrainEvent::Label(l) => {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
@@ -656,6 +747,9 @@ impl<T: Transport> Client<T> {
         if pcm.is_empty() || pcm.len() % 2 != 0 {
             return Err("audio: PCM16 needs whole samples".into());
         }
+        if !self.may_talk() {
+            return Err("session not verified".into());
+        }
         self.audio_seq += 1;
         let frame = media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm);
         self.t.send_binary(frame)
@@ -844,6 +938,17 @@ impl<T: Transport> Client<T> {
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
         };
         self.send(ev::CLIENT_STATE, &state)
+    }
+
+    /// Tell the brain the client holds screen frames (`reason`), or that they
+    /// flow again (`None`). Sends only `frames_held`, so the rest of the
+    /// brain's client state (held keys, pointer, consent) is left untouched.
+    pub fn send_frames_held(&mut self, reason: Option<&str>) -> Result<(), String> {
+        #[derive(Serialize)]
+        struct FramesHeld<'a> {
+            frames_held: Option<&'a str>,
+        }
+        self.send(ev::CLIENT_STATE, &FramesHeld { frames_held: reason })
     }
 
     /// The CLI prints these once at exit, after releasing input.

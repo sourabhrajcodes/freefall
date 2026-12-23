@@ -18,6 +18,7 @@ use freefall_client_core::plan::{Held, PlannedEvent};
 pub const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
 pub const KEYEVENTF_KEYUP: u32 = 0x0002;
 pub const KEYEVENTF_UNICODE: u32 = 0x0004;
+pub const KEYEVENTF_SCANCODE: u32 = 0x0008;
 pub const VK_TAB: u16 = 0x09;
 pub const VK_RETURN: u16 = 0x0D;
 pub const MOUSEEVENTF_MOVE: u32 = 0x0001;
@@ -123,6 +124,27 @@ pub const EXTENDED_VKS: [u16; 16] = [
 
 pub fn is_extended(key: &str) -> bool {
     EXTENDED.contains(&key.to_ascii_lowercase().as_str())
+}
+
+/// SendInput key fields for a key event: the scan-code form whenever the key
+/// has a hardware scan code (`scan_for` is MapVirtualKeyW on Windows).
+///
+/// Blender's GHOST (and other apps that read hardware scan codes) ignored a
+/// virtual-key-only Shift, so `press shift+f4` arrived as plain F4 and opened
+/// Blender's File menu instead of the Python Console. Unicode typing carries
+/// its UTF-16 unit in `scan` and stays as it is; keys with no scan code keep
+/// the virtual-key form. Extended keys (arrows, right Ctrl/Alt, Win) keep
+/// their extended flag, which is what tells their scan codes apart.
+pub fn send_key_fields(vk: u16, scan: u16, flags: u32, scan_for: &dyn Fn(u16) -> u16) -> (u16, u16, u32) {
+    if flags & KEYEVENTF_UNICODE != 0 || vk == 0 || scan != 0 {
+        return (vk, scan, flags);
+    }
+    let sc = scan_for(vk);
+    if sc == 0 {
+        (vk, scan, flags)
+    } else {
+        (0, sc, flags | KEYEVENTF_SCANCODE)
+    }
 }
 
 /// A global pixel to SendInput's 0..65535 absolute space over the virtual
@@ -487,6 +509,33 @@ fn ups_for(prefix: &[Record]) -> Vec<Record> {
         .collect()
 }
 
+/// One key press as SendInput records (key down/up, wrapped in Shift when
+/// the character needs it). The Windows backend turns each record into a
+/// scan-code event (`send_key_fields`).
+fn push_key(out: &mut Vec<Record>, vk: u16, shift: bool) {
+    const VK_LSHIFT: u16 = 0xA0;
+    if shift {
+        out.push(Record::Key {
+            vk: VK_LSHIFT,
+            scan: 0,
+            flags: 0,
+        });
+    }
+    out.push(Record::Key { vk, scan: 0, flags: 0 });
+    out.push(Record::Key {
+        vk,
+        scan: 0,
+        flags: KEYEVENTF_KEYUP,
+    });
+    if shift {
+        out.push(Record::Key {
+            vk: VK_LSHIFT,
+            scan: 0,
+            flags: KEYEVENTF_KEYUP,
+        });
+    }
+}
+
 /// A VkKeyScanExW result for `c` (low byte the virtual key, high byte the
 /// shift state; -1 when the layout has no key for it) to a virtual key.
 /// Keys that need Shift, Ctrl or Alt on this layout are refused: the plan
@@ -574,20 +623,45 @@ pub fn records_with(
                 out.push(Record::Key { vk, scan: 0, flags });
             }
             PlannedEvent::Unicode { text } => {
-                // UTF-16 units straight to the window: the clipboard and the
-                // user's layout stay untouched; surrogate pairs included.
-                // Line breaks and tabs go as Return and Tab keys (keys::typed).
-                for piece in typed(text) {
-                    let (vk, scan, flags) = match piece {
-                        Typed::Key(vk) => (vk, 0, 0),
-                        Typed::Unit(unit) => (0, unit, KEYEVENTF_UNICODE),
-                    };
-                    out.push(Record::Key { vk, scan, flags });
-                    out.push(Record::Key {
-                        vk,
-                        scan,
-                        flags: flags | KEYEVENTF_KEYUP,
-                    });
+                // Characters the active layout can type go out as physical
+                // key events (with Shift held for the characters that need
+                // it), because apps that read hardware keys, like Blender's
+                // GHOST, ignore KEYEVENTF_UNICODE typing entirely. Anything
+                // the layout cannot type (emoji, another script, dead keys
+                // the backend filters out) still goes as UTF-16 Unicode
+                // events; line breaks and tabs stay Return and Tab keys.
+                for ch in text.replace("\r\n", "\n").chars() {
+                    match ch {
+                        '\n' | '\r' => push_key(&mut out, VK_RETURN, false),
+                        '\t' => push_key(&mut out, VK_TAB, false),
+                        _ => {
+                            let physical = layout(ch).filter(|&m| m != -1).and_then(|m| {
+                                let raw = m as u16;
+                                let vk = raw & 0xFF;
+                                let shift = raw >> 8;
+                                // Ctrl/Alt (AltGr) combinations are not typed as
+                                // physical keys; Unicode typing handles them.
+                                (vk != 0 && shift & 0x06 == 0).then_some((vk, shift & 0x01 != 0))
+                            });
+                            if let Some((vk, shift)) = physical {
+                                push_key(&mut out, vk, shift);
+                            } else {
+                                let mut buf = [0u16; 2];
+                                for &unit in ch.encode_utf16(&mut buf).iter() {
+                                    out.push(Record::Key {
+                                        vk: 0,
+                                        scan: unit,
+                                        flags: KEYEVENTF_UNICODE,
+                                    });
+                                    out.push(Record::Key {
+                                        vk: 0,
+                                        scan: unit,
+                                        flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
             }
             PlannedEvent::Sleep { ms } => out.push(Record::Sleep { ms: *ms }),
@@ -599,6 +673,87 @@ pub fn records_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_with_a_scan_code_are_sent_as_scan_code_events() {
+        let us = |vk: u16| match vk {
+            0xA0 => 0x2A, // left shift
+            0x73 => 0x3E, // F4
+            0xA2 => 0x1D, // left ctrl
+            _ => 0,
+        };
+        // Shift+F4 reaches apps that read scan codes (Blender's GHOST).
+        assert_eq!(send_key_fields(0xA0, 0, 0, &us), (0, 0x2A, KEYEVENTF_SCANCODE));
+        assert_eq!(
+            send_key_fields(0x73, 0, KEYEVENTF_KEYUP, &us),
+            (0, 0x3E, KEYEVENTF_KEYUP | KEYEVENTF_SCANCODE)
+        );
+        assert_eq!(send_key_fields(0xA2, 0, 0, &us), (0, 0x1D, KEYEVENTF_SCANCODE));
+        // Extended keys keep their extended flag (arrows, right ctrl, win).
+        assert_eq!(
+            send_key_fields(0x25, 0, KEYEVENTF_EXTENDEDKEY, &|_| 0x4B),
+            (0, 0x4B, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_SCANCODE)
+        );
+        // No scan code on this layout: the virtual-key form stays.
+        assert_eq!(send_key_fields(0xE2, 0, 0, &us), (0xE2, 0, 0));
+        // Unicode typing keeps its UTF-16 unit in scan, with no virtual key.
+        assert_eq!(
+            send_key_fields(0, 0x263A, KEYEVENTF_UNICODE, &|_| 99),
+            (0, 0x263A, KEYEVENTF_UNICODE)
+        );
+        assert_eq!(
+            send_key_fields(0, 0x263A, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, &|_| 99),
+            (0, 0x263A, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)
+        );
+    }
+
+    #[test]
+    fn typed_text_uses_physical_keys_when_the_layout_has_them() {
+        let screen = [0, 0, 1920, 1080];
+        // VkKeyScanExW on a US layout: 'a' 0x0041, 'A' 0x0141, '(' 0x0139.
+        let us = |c: char| match c {
+            'a' => Some(0x0041),
+            'A' => Some(0x0141),
+            '(' => Some(0x0139),
+            'e' => Some(-1), // not on this layout: Unicode fallback
+            _ => None,
+        };
+        let got = records_with(&[PlannedEvent::Unicode { text: "aA(e".into() }], screen, &us).unwrap();
+        let k = |vk, flags| Record::Key { vk, scan: 0, flags };
+        let shift_down = k(0xA0, 0);
+        let shift_up = k(0xA0, KEYEVENTF_KEYUP);
+        let unit = |u: u8, flags| Record::Key {
+            vk: 0,
+            scan: u as u16,
+            flags: KEYEVENTF_UNICODE | flags,
+        };
+        assert_eq!(
+            got,
+            vec![
+                k(0x41, 0),
+                k(0x41, KEYEVENTF_KEYUP),
+                shift_down.clone(),
+                k(0x41, 0),
+                k(0x41, KEYEVENTF_KEYUP),
+                shift_up.clone(),
+                shift_down,
+                k(0x39, 0),
+                k(0x39, KEYEVENTF_KEYUP),
+                shift_up,
+                unit(b'e', 0),
+                unit(b'e', KEYEVENTF_KEYUP),
+            ]
+        );
+        // A character needing Ctrl/Alt (AltGr, e.g. '@' on some layouts) is
+        // not typed as a physical key; it falls back to Unicode.
+        let altgr = |_: char| Some(0x0632);
+        let got = records_with(&[PlannedEvent::Unicode { text: "@".into() }], screen, &altgr).unwrap();
+        assert_eq!(
+            got,
+            vec![unit(b'@', 0), unit(b'@', KEYEVENTF_KEYUP)],
+            "AltGr character falls back to Unicode"
+        );
+    }
 
     #[test]
     fn named_letters_function_and_layout_keys() {

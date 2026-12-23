@@ -101,8 +101,13 @@ class VoicePipeline:
         try:
             async with asyncio.timeout(5.0):
                 answers = await self.decider.decide(questions, text=text)
-            probs = [a.probability for a in answers if a.probability is not None]
-            return (min(probs) if probs else None), (time.perf_counter() - t0) * 1000
+            # Every predicate asked must be answered: a decider that cannot
+            # judge one of them (the offline one has no opinion on
+            # intent_complete) must not let the other alone fire a partial.
+            probs = [a.probability for a in answers]
+            if len(probs) != len(questions) or any(p is None for p in probs):
+                return None, (time.perf_counter() - t0) * 1000
+            return min(probs), (time.perf_counter() - t0) * 1000
         except Exception:
             return None, (time.perf_counter() - t0) * 1000
 

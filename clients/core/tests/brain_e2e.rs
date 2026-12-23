@@ -48,6 +48,10 @@ fn repo() -> PathBuf {
 }
 
 fn brain() -> Option<FakeBrain> {
+    test_brain(None)
+}
+
+fn test_brain(owner: Option<&freefall_client_core::owner::OwnerToken>) -> Option<FakeBrain> {
     let Ok(python) = std::env::var("FREEFALL_PYTHON") else {
         eprintln!("skipped: set FREEFALL_PYTHON to a Python with the brain installed");
         return None;
@@ -55,7 +59,12 @@ fn brain() -> Option<FakeBrain> {
     let root = repo();
     let data = root.join(".scratch/fake-brain");
     std::fs::create_dir_all(&data).unwrap();
-    let mut child = Command::new(python)
+    let mut cmd = Command::new(python);
+    cmd.env_remove("FREEFALL_OWNER_TOKEN");
+    if let Some(token) = owner {
+        cmd.env("FREEFALL_OWNER_TOKEN", token.as_str());
+    }
+    let mut child = cmd
         .arg(root.join("clients/scripts/fake_brain.py"))
         .arg("--data-dir")
         .arg(&data)
@@ -100,6 +109,21 @@ fn run_demo(c: &mut Client<WsTransport>) {
         }
     }
     panic!("task did not finish: results {:?} log {:?}", c.results, c.log);
+}
+
+#[test]
+fn app_and_server_verify_each_other() {
+    let token = freefall_client_core::owner::new_token().unwrap();
+    let Some(b) = test_brain(Some(&token)) else { return };
+    let connect = || {
+        let (backends, _) = fakes::backends(None);
+        let t = WsTransport::connect(&b.url, Duration::from_secs(5)).unwrap();
+        Client::new(ClientConfig::new("freefall-test/0.1"), t, backends)
+    };
+    assert!(connect().start(Duration::from_secs(5)).is_err());
+    let mut client = connect();
+    client.start_with_owner(Duration::from_secs(5), Some(&token)).unwrap();
+    run_demo(&mut client);
 }
 
 #[test]

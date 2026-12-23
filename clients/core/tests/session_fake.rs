@@ -154,6 +154,42 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
 }
 
 #[test]
+fn holding_frames_reports_only_frames_held_in_client_state() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    c.send_frames_held(Some("Windows is asking for permission (UAC)"))
+        .unwrap();
+    let state = brain.expect(ev::CLIENT_STATE);
+    assert_eq!(state["frames_held"], json!("Windows is asking for permission (UAC)"));
+    assert!(
+        state.get("held").is_none() && state.get("pointer").is_none() && state.get("drive_consent").is_none(),
+        "nothing else in client state is overwritten: {state}"
+    );
+    c.send_frames_held(None).unwrap();
+    let state = brain.expect(ev::CLIENT_STATE);
+    assert!(state.get("frames_held").is_some_and(Value::is_null), "{state}");
+}
+
+#[test]
+fn a_frame_mapping_survives_a_slow_turn_with_many_newer_frames() {
+    // A 20 s model turn while the screen animates at 4 fps sends 80 frames;
+    // the command names the frame the planner looked at. That mapping must
+    // still be there (it used to fall out of a 16-entry history in ~4 s).
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    for _ in 0..80 {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect(ev::FRAME_META);
+    }
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "late", "line": "double 449 421", "frame_seq": 1, "mode": "dry-run"}]),
+    );
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(r[0]["observed"]["planned"][0], "mouse_move 449.5 421.5");
+}
+
+#[test]
 fn full_screen_dry_run_plans_and_posts_nothing() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert!(c.capture_once().unwrap());

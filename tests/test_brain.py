@@ -287,6 +287,29 @@ def test_missing_step_done_probability_is_unverified():
     assert result.status == "unverified" and result.verified_p is None
 
 
+def test_a_separate_verifier_checks_done_while_the_gate_decider_scores_risk():
+    risk_decider = FakeDecider({"risk": 0, "step_done": 0.0})
+    verify_decider = FakeDecider({"step_done": 0.9})
+    brain, *_ = make('done "ready"\n', decider=risk_decider, dry_run=False)
+    brain.verify_decider = verify_decider
+    result = asyncio.run(brain.run("finish the job"))
+    assert result.status == "done" and result.verified_p == 0.9
+    assert any("step_done" in c["questions"] for c in verify_decider.calls)
+    assert not any("step_done" in c["questions"] for c in risk_decider.calls)
+
+
+def test_local_decider_cannot_verify_done():
+    # The offline heuristic has no eyes: a live run must end unverified, never
+    # Done (LocalDecider used to answer step_done = 0.5, exactly the threshold,
+    # so every `done` was accepted without checking anything).
+    from freefall.decide.local import LocalDecider
+
+    brain, *_ = make('done "saved the file"\n', decider=LocalDecider(), dry_run=False)
+    result = asyncio.run(brain.run("save the file"))
+    assert result.status == "unverified" and result.verified_p is None
+    assert "returned no verdict" in result.error
+
+
 def test_missing_verifier_preserves_dry_run_and_explicit_opt_out():
     for options in ({"dry_run": True}, {"dry_run": False, "verify_done": False}):
         brain, *_ = make('done "ready"\n', **options)

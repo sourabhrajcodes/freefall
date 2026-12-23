@@ -108,7 +108,13 @@ def step_done() -> Question:
     return Question(
         name="step_done",
         kind="predicate",
-        instructions=("Looking at the latest screenshot, has the expected effect described in the text happened?"),
+        instructions=(
+            "Looking at the latest screenshot, has the expected effect described in the text happened? "
+            "The screenshot must show it: the text is a claim, not evidence. If the text says a file was "
+            "saved or something was created, the screen must show it finished (e.g. the file's name in the "
+            "title with no unsaved marker and a Saved status, or the file listed); any visible sign that it "
+            "was not saved or not finished means low."
+        ),
     )
 
 

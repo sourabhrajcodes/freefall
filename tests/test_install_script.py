@@ -20,6 +20,10 @@ CANDIDATES = [ROOT / "scripts" / "public" / "site" / "install.sh", ROOT / "docs"
 SCRIPT = next((p for p in CANDIDATES if p.exists()), None)
 if SCRIPT is None:
     pytest.skip("install.sh not present", allow_module_level=True)
+if os.name == "nt" and shutil.which("sh") is None:
+    # The website installer is a POSIX sh script; Windows has no `sh` unless
+    # Git Bash/WSL adds one, and running it is covered on Linux and macOS.
+    pytest.skip("install.sh needs a POSIX sh (none on this Windows machine)", allow_module_level=True)
 
 IS_MAC = sys.platform == "darwin" and shutil.which("hdiutil") is not None
 DMG = "Freefall-macOS.dmg"

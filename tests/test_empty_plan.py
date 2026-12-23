@@ -1,6 +1,7 @@
 """A stream can have valid events and still give the planner no text (#832)."""
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -34,25 +35,39 @@ def plan(monkeypatch, body, *, stop=False):
             return await brain.run("read the label")
 
     result = asyncio.run(run())
-    assert len(requests) == 1
     assert not backend.posted
-    return result
+    return result, requests
 
 
-@pytest.mark.parametrize("body", [END, USAGE, ROLE + END, BLANK + BLANK + END, EMPTY_AT_LIMIT])
+@pytest.mark.parametrize("body", [END, USAGE, ROLE + END, BLANK + BLANK + END])
 def test_empty_plan_stops_without_sending_the_screen_again(monkeypatch, body):
-    result = plan(monkeypatch, body)
+    result, requests = plan(monkeypatch, body)
+    assert len(requests) == 1
     assert result.status == "error" and result.failed_model == "openai-compatible:test"
     assert result.error == "the planner returned no text"
     assert result.commands == 0
 
 
+def test_empty_reply_at_the_token_limit_is_retried_with_more_room(monkeypatch):
+    # A reasoning model that spent max_tokens on hidden reasoning gets more
+    # requests with a larger budget (never a second turn), up to two retries.
+    result, requests = plan(monkeypatch, EMPTY_AT_LIMIT)
+    assert len(requests) == 3
+    assert [json.loads(r.content)["max_tokens"] for r in requests] == [600, 4096, 16384]
+    assert result.status == "error" and result.failed_model == "openai-compatible:test"
+    assert result.error == "the planner returned no text"
+    assert result.commands == 0
+    assert result.turns == 1
+
+
 def test_text_can_follow_a_role_and_whitespace_and_end_with_usage(monkeypatch):
-    result = plan(monkeypatch, ROLE + BLANK + COMMAND + USAGE + END)
+    result, requests = plan(monkeypatch, ROLE + BLANK + COMMAND + USAGE + END)
+    assert len(requests) == 1
     assert result.status == "done" and result.commands == 1 and result.summary == "ready"
 
 
 def test_stopping_before_the_first_token_is_not_a_model_failure(monkeypatch):
-    result = plan(monkeypatch, END, stop=True)
+    result, requests = plan(monkeypatch, END, stop=True)
+    assert len(requests) == 1
     assert result.status == "stopped" and result.summary == "user stop"
     assert not result.failed_model

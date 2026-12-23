@@ -3,6 +3,7 @@ setlocal
 set "APP="
 if defined FREEFALL_APP set "APP=%FREEFALL_APP%"
 if not defined APP if exist "%~dp0clients\target\release\freefall-app.exe" set "APP=%~dp0clients\target\release\freefall-app.exe"
+if not defined APP if exist "%~dp0dist\freefall-app.exe" set "APP=%~dp0dist\freefall-app.exe"
 if not defined APP if exist "%~dp0clients\target\aarch64-pc-windows-msvc\release\freefall-app.exe" set "APP=%~dp0clients\target\aarch64-pc-windows-msvc\release\freefall-app.exe"
 if not defined APP (
     echo freefall-app.exe was not found. Build it first, for example: 1>&2

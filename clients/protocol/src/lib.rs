@@ -194,6 +194,23 @@ pub struct SessionCreate {
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// "screen" (full display, the default) or "app" (Private mode only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture: Option<String>,
+    /// Some(false) only when the person turned confirmations off: the brain
+    /// honours it only from the session that proved the owner token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<bool>,
+    /// Some(false) only when per-app notes are off for this session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_notes: Option<bool>,
+    /// Fresh per session, from the app that started the brain. The token
+    /// itself never crosses the socket: the app sends this nonce and
+    /// HMAC-SHA256(token, "freefall owner app\n" + nonce) as `owner_proof`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_nonce: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_proof: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -325,6 +342,14 @@ pub struct SessionCreated {
     pub provider: Option<String>,
     #[serde(default)]
     pub decider: Option<String>,
+    #[serde(default)]
+    pub routines: Option<bool>,
+    #[serde(default)]
+    pub voice_local: Option<bool>,
+    /// Only to the session that proved the owner token: hex
+    /// HMAC-SHA256(token, "freefall owner brain\n" + the app's nonce).
+    #[serde(default)]
+    pub owner_proof: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

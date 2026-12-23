@@ -26,7 +26,7 @@ UNKNOWN = "(the focused element is unknown)"
     [
         ('type #3 "Jev"\ntype "\\t"\npress return\ndone "x"\n', "press return"),
         ('type #3 "Jev\\t"\npress space\ndone "x"\n', "press space"),
-        ('type #3 "Jev\\t"\ntype "Bob Smith"\ndone "x"\n', 'type "Bob Smith"'),
+        ('type #3 "Jev\\t"\ntype "Bob Smith"\ndone "x"\n', 'type "9 characters"'),
     ],
 )
 def test_a_typed_tab_then_a_press_asks(monkeypatch, script, asked_line):

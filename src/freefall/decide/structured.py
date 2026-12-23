@@ -1,10 +1,13 @@
 """Portable JSON fallback and shared answer validation."""
 
 import json
+import re
 from time import perf_counter
 
 from ..providers.base import Message, Provider
-from .base import Answer, Question
+from .base import Answer, MalformedDecision, Question
+
+_THINK = re.compile(r"^\s*<think>.*?</think>\s*", re.S)
 
 
 def validate(questions):
@@ -128,10 +131,18 @@ class StructuredDecider:
             chunk
             async for chunk in self.provider.stream(messages, images=images, max_tokens=max(800, 128 * len(questions)))
         ]
-        raw = "".join(chunks).strip()
+        raw = _THINK.sub("", "".join(chunks)).strip()
         if raw.startswith("```") and raw.endswith("```"):
             raw = raw[3:-3].removeprefix("json").strip()
-        return answers(questions, _rows(raw), self.name, start)
+        try:
+            return answers(questions, _rows(raw), self.name, start)
+        except MalformedDecision:
+            raise
+        except ValueError as exc:
+            # A reply that is not the JSON we asked for is a malformed
+            # decision, not a transport failure: the safety gate must ask
+            # rather than fall back to the offline keyword check.
+            raise MalformedDecision(f"malformed decision reply: {exc}") from None
 
 
 def create(spec_rest, config):

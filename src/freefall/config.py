@@ -169,16 +169,22 @@ def check_base_url(vendor: str, url: str) -> None:
 
 
 # Turn limits when the user has not set max_turns. Drive tasks often need
-# more than six turns: 4 of 14 real Drive runs stopped at 6 before finishing.
-# The repeat detector and Esc twice still stop a run that goes nowhere.
+# more than six turns: 4 of 14 real Drive runs stopped at 6 before finishing,
+# and a real "install Blender" Drive run took all 10 turns just to reach the
+# installer's Destination Folder page. The repeat detector and Esc twice still
+# stop a run that goes nowhere.
 DEFAULT_MAX_TURNS = 6
-DRIVE_MAX_TURNS = 10
+DRIVE_MAX_TURNS = 20
 
 
 @dataclass
 class Config:
     provider: str = "openrouter:google/gemini-3.1-flash-lite"
     decider: str = "openai:gpt-6-luna"
+    # Optional separate checker for `done` verification (and early done): lets
+    # a fast/offline risk decider run on every line while a vision model that
+    # can judge the screenshot only runs once per `done`. Empty = use decider.
+    verify_decider: str = ""
     dry_run: bool = True
 
     # capture
@@ -196,7 +202,10 @@ class Config:
     # run), DEFAULT_MAX_TURNS otherwise. Any other value, from the config
     # file, FREEFALL_MAX_TURNS or --max-turns, is used in every mode.
     max_turns: int = 0
-    max_seconds: float = 120.0
+    # A Drive task that downloads and installs software takes minutes: the
+    # model waits for a 251 MB download and walks a setup wizard. 120 s ended
+    # those runs halfway; Stop and Esc twice still stop a run at once.
+    max_seconds: float = 300.0
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5

@@ -239,8 +239,10 @@ class LocalDecider:
                     a.probability = 0.85 if imperative(text) else 0.3
                 elif q.name == "needs_replan":
                     a.probability = 0.1
-                else:
-                    a.probability = 0.5
+                # Any other predicate (step_done) needs to judge the screenshot.
+                # Offline heuristics cannot, so they give no verdict instead of
+                # a coin-flip 0.5, which sat exactly on the done threshold and
+                # accepted every `done` claim without any verification.
             elif q.kind == "choice":
                 opts = q.options or []
                 words = set(re.findall(r"\w+", text.lower()))

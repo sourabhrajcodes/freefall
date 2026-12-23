@@ -820,11 +820,16 @@ def normalize_for_deny(text: str) -> str:
     # checked: the result joins the distinct readings (READINGS_SEP), so
     # reading it another way can only add a deny.
     # main's reading before #340 (ansi_c_strings_v1) comes first and as it
-    # was, so this is never laxer than main.
-    readings = dict.fromkeys(
-        [ansi_c_strings_v1(out)]
-        + [ansi_c_strings(out, q, c) for q, c in ((True, True), (True, False), (False, True), (False, False))]
-    )
+    # was, so this is never laxer than main. Both ANSI-C readers only change
+    # $'...' and $"..." strings, so plain text skips the five full scans (the
+    # adversarial-repeat timings at the 2,000-character cap were mostly this).
+    if "$'" not in out and '$"' not in out:
+        readings = [out]
+    else:
+        readings = dict.fromkeys(
+            [ansi_c_strings_v1(out)]
+            + [ansi_c_strings(out, q, c) for q, c in ((True, True), (True, False), (False, True), (False, False))]
+        )
     done = []
     for r in readings:
         r = re.sub(r"""(['"])([\w./-]*)\1""", r"\2", r)
@@ -864,6 +869,60 @@ SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown
 # and "document" from Windows UIA and Linux AT-SPI). Return in one can send a
 # message, submit a form or post: a chat composer is a text area like any
 # other (dev #353).
+_OPEN_EXEC_FILE = re.compile(
+    r"\.(exe|bat|cmd|ps1|psm1|vbs|vbe|jse|wsf|wsh|msi|msp|mst|scr|pif|hta|cpl|msc|lnk|url|reg|jar|dll|sys|drv|inf|gadget)$",
+    re.I,
+)
+_OPEN_SHELLS = frozenset(
+    {
+        "cmd",
+        "powershell",
+        "pwsh",
+        "wscript",
+        "cscript",
+        "mshta",
+        "regsvr32",
+        "rundll32",
+        "regedit",
+        "bash",
+        "wsl",
+        "wt",
+        "conhost",
+        "schtasks",
+        "at",
+        "certutil",
+        "bitsadmin",
+        "msiexec",
+    }
+)
+
+
+def open_risk(target: str) -> str:
+    """Why an `open` target needs confirmation, or "". Apps and folders with
+    plain names, web links and mail links return ""."""
+    t = target.strip().strip("\"'").strip()
+    if not t:
+        return ""
+    low = t.lower()
+    if low.startswith(("\\\\", "//")):
+        return "opens a network path, which may run code or send credentials"
+    scheme = re.match(r"^([a-z][a-z0-9+.-]*):", low)
+    if scheme and not re.match(r"^[a-z]:[\\/]", low):
+        name = scheme.group(1)
+        if name not in ("http", "https", "mailto"):
+            return f"opens a {name}: link, which can run code"
+        if name != "mailto" and _OPEN_EXEC_FILE.search(low.split("?", 1)[0].split("#", 1)[0]):
+            return "opens a link to a program or script"
+        return ""
+    base = re.split(r"[\\/]", low)[-1]
+    if _OPEN_EXEC_FILE.search(base):
+        kind = base.rsplit(".", 1)[-1].upper()
+        return f"opens a {kind} file, which can run code"
+    if base in _OPEN_SHELLS:
+        return f"starts {base}, a command shell or system tool"
+    return ""
+
+
 TEXT_INPUT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox", "document"}
 # Single-line inputs, where a search or address field's Return only searches
 # or opens the address. A text area or document is never one of these.
@@ -1632,6 +1691,12 @@ class SafetyGate:
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
                 floor = "the focused element is unknown"
+            if not floor and cmd.verb == "open":
+                # Launching a program, script, installer, shell or network path
+                # can run code (or leak credentials over SMB) without looking
+                # risky to a keyword check. Plain app names, folders and web
+                # links stay allowed.
+                floor = open_risk(str(cmd.args.get("text") or ""))
             if score is None:
                 # No usable score (a broken decider, see risk()): ask rather
                 # than read nothing as "no risk".

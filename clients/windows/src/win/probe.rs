@@ -7,6 +7,9 @@ use std::ffi::c_void;
 use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
+};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     QueryFullProcessImageNameW, WaitForSingleObject,
@@ -18,6 +21,46 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PWSTR};
 
 use crate::winlist::{self, RawWindow};
+
+/// The input desktop is secure unless its name is known to be `Default`:
+/// an unknown or unreadable name fails closed like `Winlogon` (a UAC prompt,
+/// sign-in or lock screen) does.
+fn desktop_is_secure(name: &str) -> bool {
+    !name.eq_ignore_ascii_case("Default")
+}
+
+/// True while the secure desktop (a UAC consent prompt, sign-in or lock
+/// screen) owns the input. Screen capture fails there and synthetic input
+/// cannot reach it, so the app holds frames and waits for the person.
+pub fn secure_desktop() -> bool {
+    // SAFETY: OpenInputDesktop returns an owned desktop handle (closed below);
+    // the name buffer is sized by the first query and read up to that length.
+    unsafe {
+        let Ok(desktop) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) else {
+            return true; // locked or switching desktops: nothing can be captured
+        };
+        let mut needed = 0u32;
+        let _ = GetUserObjectInformationW(HANDLE(desktop.0), UOI_NAME, None, 0, Some(&mut needed));
+        let mut name = String::new();
+        if needed > 0 {
+            let mut buf = vec![0u16; (needed as usize).div_ceil(2)];
+            if GetUserObjectInformationW(
+                HANDLE(desktop.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr().cast()),
+                needed,
+                Some(&mut needed),
+            )
+            .is_ok()
+            {
+                let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+                name = String::from_utf16_lossy(&buf[..len]);
+            }
+        }
+        let _ = CloseDesktop(desktop);
+        desktop_is_secure(&name)
+    }
+}
 
 struct Process(HANDLE);
 
@@ -224,6 +267,14 @@ mod tests {
         // the exited process must answer None anyway. (From public #75.)
         assert_eq!(start_time(pid), None);
         assert_eq!(start_time(0), None);
+    }
+
+    #[test]
+    fn every_desktop_but_default_is_held_and_unknown_fails_closed() {
+        assert!(desktop_is_secure("Winlogon"));
+        assert!(desktop_is_secure(""));
+        assert!(!desktop_is_secure("Default"));
+        assert!(!desktop_is_secure("default"));
     }
 
     #[test]
