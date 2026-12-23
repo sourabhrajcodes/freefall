@@ -20,8 +20,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from websockets.asyncio.server import serve as listen
-from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
+from websockets.asyncio.server import ServerConnection, serve as listen
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidMessage, InvalidUpgrade
 
 from .dispatch import DryRunOnly, MissingKey
 from .session import Session
@@ -242,6 +242,24 @@ class _ProbeFilter(logging.Filter):
         return not probe
 
 
+class _LogHandshakeErrors(ServerConnection):
+    """Log handshake failures that websockets 17 handles silently.
+
+    Malformed HTTP requests are recorded in protocol.handshake_exc and only
+    debug-logged by newer websockets; report them at error level again so
+    broken clients stay visible in brain.log. _ProbeFilter still drops probes.
+    """
+
+    async def handshake(self, *args, **kwargs):
+        await super().handshake(*args, **kwargs)
+        exc = self.protocol.handshake_exc
+        if isinstance(exc, InvalidHandshake):
+            try:
+                raise exc
+            except InvalidHandshake:
+                self.logger.error("opening handshake failed", exc_info=True)
+
+
 def ws_logger() -> logging.Logger:
     log = logging.getLogger("freefall.server.ws")
     if not any(isinstance(f, _ProbeFilter) for f in log.filters):
@@ -252,7 +270,15 @@ def ws_logger() -> logging.Logger:
 async def serve(host, port, cfg):
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+    async with listen(
+        hub.websocket,
+        host,
+        port,
+        max_size=8 << 20,
+        origins=[None],
+        logger=ws_logger(),
+        create_connection=_LogHandshakeErrors,
+    ):
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)
         else:

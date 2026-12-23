@@ -7,7 +7,7 @@ from io import BytesIO
 
 import pytest
 from PIL import Image
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp import Client
 
 from brain_host import as_brain_host
 from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
@@ -350,22 +350,19 @@ def test_http_auth(monkeypatch):
 
 def test_sdk_tools():
     async def run():
-        async with (
-            client() as (ws, s),
-            create_connected_server_and_client_session(build(s)) as c,
-        ):
+        async with client() as (ws, s), Client(build(s)) as c:
             tools = (await c.list_tools()).tools
-            assert len(tools) == 9 and all(t.description and t.inputSchema for t in tools)
-            assert (await c.call_tool("freefall_observe", {})).content[1].mimeType == "image/jpeg"
-            assert (await c.call_tool("freefall_set_mode", {"mode": "drive"})).isError
+            assert len(tools) == 9 and all(t.description and t.input_schema for t in tools)
+            assert (await c.call_tool("freefall_observe", {})).content[1].mime_type == "image/jpeg"
+            assert (await c.call_tool("freefall_set_mode", {"mode": "drive"})).is_error
             q = dict(name="ok", kind="predicate", instructions="Ready?")
             assert "probability" in (await c.call_tool("freefall_decide", {"questions": [q]})).content[0].text
             assert "denied" in (await c.call_tool("freefall_act", {"lines": ['type "sudo test"']})).content[0].text
-            assert (await c.call_tool("freefall_act", {"lines": ["click 500 500"]})).isError
+            assert (await c.call_tool("freefall_act", {"lines": ["click 500 500"]})).is_error
             result = await c.call_tool("freefall_run_task", {"text": "hello"})
             key = json.loads(result.content[0].text)["task_id"]
             await until(ws, "computer.commands")
-            assert not (await c.call_tool("freefall_stop", {})).isError
+            assert not (await c.call_tool("freefall_stop", {})).is_error
             assert "stopped" in (await c.call_tool("freefall_task_status", {"id": key})).content[0].text
             assert "hello" in (await c.call_tool("freefall_tasks", {})).content[0].text
 
@@ -405,9 +402,9 @@ def test_local_observe_uses_capture_settings(monkeypatch):
             heartbeat_s=5.0,
         )
         session = Session(cfg)
-        async with create_connected_server_and_client_session(build(session)) as client:
+        async with Client(build(session)) as client:
             result = await client.call_tool("freefall_observe", {})
-        assert not result.isError
+        assert not result.is_error
         with Image.open(BytesIO(b64decode(result.content[1].data))) as image:
             assert image.size == (64, 48)
         assert session.capture.fps == cfg.fps
